@@ -1,0 +1,7 @@
+/.android-toolchain/
+/.gradle/
+/.kotlin/
+/local.properties
+/.idea/
+*.iml
+**/build/
