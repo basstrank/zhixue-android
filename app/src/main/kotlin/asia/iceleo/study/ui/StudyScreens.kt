@@ -5,6 +5,8 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -23,6 +25,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -45,21 +48,14 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import asia.iceleo.study.data.Announcement
+import asia.iceleo.study.data.LearningPage
 import asia.iceleo.study.data.StudyPage
 
 private data class ServiceLink(val title: String, val page: StudyPage)
 
-private val learningServices = listOf(
-    "学习通" to listOf(
-        ServiceLink("课程学习", StudyPage.CHAOXING_COURSES),
-        ServiceLink("课堂签到", StudyPage.CHAOXING_ATTENDANCE),
-    ),
-    "智慧树" to listOf(ServiceLink("课程学习", StudyPage.ZHIHUISHU_COURSES)),
-    "智慧职教" to listOf(
-        ServiceLink("课程学习", StudyPage.ICVE_COURSES),
-        ServiceLink("课堂签到", StudyPage.ICVE_ATTENDANCE),
-    ),
-)
+private val learningServices = LearningPage.entries.groupBy(keySelector = { it.platform.label }) {
+    ServiceLink(if (it.attendance) "签到记录" else "课程与章节", it.page)
+}
 
 private val accountLinks = listOf(
     StudyPage.WALLET, StudyPage.SHOP, StudyPage.VAULT, StudyPage.INVITE,
@@ -75,7 +71,7 @@ internal fun DashboardScreen(
 ) {
     ScrollPage {
         PageTitle("工作台")
-        BalanceCard(balance, refresh) { openPage(StudyPage.WALLET) }
+        BalanceCard(balance, refresh, "查看钱包") { openPage(StudyPage.WALLET) }
         SectionTitle("常用入口")
         OutlinedCard(Modifier.fillMaxWidth()) {
             EntryRow("网站公告", openAnnouncements)
@@ -86,7 +82,12 @@ internal fun DashboardScreen(
 }
 
 @Composable
-private fun BalanceCard(balance: LoadState<String>, refresh: () -> Unit, wallet: () -> Unit) {
+internal fun BalanceCard(
+    balance: LoadState<String>,
+    refresh: () -> Unit,
+    actionLabel: String,
+    action: () -> Unit,
+) {
     val heroText = Color(0xFFEEF8F3)
     val heroAccent = Color(0xFFADDCCB)
     val loading = balance == LoadState.Loading || balance == LoadState.Idle
@@ -122,9 +123,9 @@ private fun BalanceCard(balance: LoadState<String>, refresh: () -> Unit, wallet:
                 }
             }
             TextButton(
-                onClick = wallet,
+                onClick = action,
                 colors = ButtonDefaults.textButtonColors(contentColor = heroText),
-            ) { Text("查看钱包") }
+            ) { Text(actionLabel) }
         }
     }
 }
@@ -141,7 +142,13 @@ internal fun ServicesScreen(openPage: (StudyPage) -> Unit) {
 }
 
 @Composable
-internal fun AccountScreen(email: String, openPage: (StudyPage) -> Unit, signOut: () -> Unit) {
+internal fun AccountScreen(
+    email: String,
+    openPage: (StudyPage) -> Unit,
+    signOut: () -> Unit,
+    appearance: StudyAppearance,
+    changeAppearance: (StudyAppearance) -> Unit,
+) {
     ScrollPage {
         PageTitle("我的")
         Card(
@@ -155,7 +162,26 @@ internal fun AccountScreen(email: String, openPage: (StudyPage) -> Unit, signOut
         }
         SectionTitle("账户服务")
         ServiceLinks(accountLinks, openPage)
+        SectionTitle("外观")
+        AppearanceOptions(appearance, changeAppearance)
         OutlinedButton(onClick = signOut, modifier = Modifier.fillMaxWidth()) { Text("退出登录") }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun AppearanceOptions(
+    appearance: StudyAppearance,
+    changeAppearance: (StudyAppearance) -> Unit,
+) {
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        StudyAppearance.entries.forEach { option ->
+            FilterChip(
+                selected = option == appearance,
+                onClick = { changeAppearance(option) },
+                label = { Text(option.label) },
+            )
+        }
     }
 }
 

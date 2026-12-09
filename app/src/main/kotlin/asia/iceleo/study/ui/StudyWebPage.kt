@@ -3,6 +3,7 @@ package asia.iceleo.study.ui
 import android.annotation.SuppressLint
 import android.content.ActivityNotFoundException
 import android.net.Uri
+import android.view.ContextThemeWrapper
 import android.webkit.CookieManager
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.ValueCallback
@@ -51,6 +52,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
+import asia.iceleo.study.R
+import asia.iceleo.study.data.LearningPage
 import asia.iceleo.study.data.STUDY_ORIGIN
 import asia.iceleo.study.data.StudyPage
 import asia.iceleo.study.data.StudySession
@@ -67,6 +70,7 @@ internal fun StudyWebPage(
     openExternal: (Uri) -> Unit,
     snackbar: SnackbarHostState,
     onSessionEnded: () -> Unit = {},
+    onLearningPage: ((LearningPage) -> Unit)? = null,
 ) {
     var webView by remember { mutableStateOf<WebView?>(null) }
     var loading by remember { mutableStateOf(true) }
@@ -76,7 +80,10 @@ internal fun StudyWebPage(
     var fileCallback by remember { mutableStateOf<ValueCallback<Array<Uri>>?>(null) }
     val closePage by rememberUpdatedState(close)
     val sessionEnded by rememberUpdatedState(onSessionEnded)
+    val openLearningPage by rememberUpdatedState(onLearningPage)
     val scope = rememberCoroutineScope()
+    val webTheme = if (LocalStudyDarkTheme.current) R.style.Theme_Zhixue_WebDark
+        else R.style.Theme_Zhixue_WebLight
     val selectFile = rememberLauncherForActivityResult(
         ActivityResultContracts.StartActivityForResult(),
     ) { result ->
@@ -113,7 +120,7 @@ internal fun StudyWebPage(
                 AndroidView(
                     modifier = Modifier.fillMaxSize(),
                     factory = { context ->
-                        WebView(context).apply {
+                        WebView(ContextThemeWrapper(context, webTheme)).apply {
                             configureStudyWebView()
                             val sharedSession = shareStudySession(session)
                             webViewClient = StudyWebViewClient(
@@ -133,6 +140,9 @@ internal fun StudyWebPage(
                                     }
                                 },
                                 onLoginPage = { if (sharedSession) sessionEnded() },
+                                onLearningPage = onLearningPage?.let {
+                                    { target -> openLearningPage?.invoke(target) }
+                                },
                                 onRendererLost = {
                                     unavailable = true
                                     loading = false
@@ -238,15 +248,19 @@ private class StudyWebViewClient(
     private val onError: () -> Unit,
     private val onExternal: (Uri?) -> Unit,
     private val onLoginPage: () -> Unit,
+    private val onLearningPage: ((LearningPage) -> Unit)?,
     private val onRendererLost: () -> Unit,
 ) : WebViewClient() {
+    private var openedLearningPage = false
+
     override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
         if (!request.isForMainFrame) return false
-        return handleOutsideUrl(request.url.toString())
+        val url = request.url.toString()
+        return handleLearningUrl(url) || handleOutsideUrl(url)
     }
 
     override fun onPageStarted(view: WebView, url: String, icon: android.graphics.Bitmap?) {
-        if (handleOutsideUrl(url)) {
+        if (handleLearningUrl(url) || handleOutsideUrl(url)) {
             view.stopLoading()
             onReady()
         } else {
@@ -260,7 +274,7 @@ private class StudyWebViewClient(
     }
 
     override fun doUpdateVisitedHistory(view: WebView, url: String, isReload: Boolean) {
-        checkLoginPage(url)
+        if (!handleLearningUrl(url)) checkLoginPage(url)
     }
 
     override fun onReceivedError(
@@ -288,6 +302,15 @@ private class StudyWebViewClient(
         val target = secureWebUrl(url)
         if (target != null && isStudyOrigin(target)) return false
         onExternal(target?.let { Uri.parse(it.toASCIIString()) })
+        return true
+    }
+
+    private fun handleLearningUrl(url: String): Boolean {
+        val open = onLearningPage ?: return false
+        if (openedLearningPage) return true
+        val target = LearningPage.forUrl(url) ?: return false
+        openedLearningPage = true
+        open(target)
         return true
     }
 

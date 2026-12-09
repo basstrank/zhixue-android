@@ -5,11 +5,11 @@ import java.net.URISyntaxException
 import org.json.JSONObject
 
 internal enum class StudyPage(val path: String, val title: String) {
-    CHAOXING_COURSES("/chaoxing-fanya", "学习通课程学习"),
-    CHAOXING_ATTENDANCE("/chaoxing-signin", "学习通课堂签到"),
-    ZHIHUISHU_COURSES("/zhihuishu-panel", "智慧树课程学习"),
-    ICVE_COURSES("/icve-fanya", "智慧职教课程学习"),
-    ICVE_ATTENDANCE("/icve-signin", "智慧职教课堂签到"),
+    CHAOXING_COURSES("/chaoxing-fanya", "学习通课程"),
+    CHAOXING_ATTENDANCE("/chaoxing-signin", "学习通签到记录"),
+    ZHIHUISHU_COURSES("/zhihuishu-panel", "智慧树课程"),
+    ICVE_COURSES("/icve-fanya", "智慧职教课程"),
+    ICVE_ATTENDANCE("/icve-signin", "智慧职教签到记录"),
     WALLET("/wallet", "R 点钱包"),
     SHOP("/shop", "商城与订单"),
     VAULT("/vault", "密码夹"),
