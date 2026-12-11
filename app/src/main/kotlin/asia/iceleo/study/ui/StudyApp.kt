@@ -59,6 +59,7 @@ import asia.iceleo.study.data.LearningPage
 import asia.iceleo.study.data.LearningPlatform
 import asia.iceleo.study.data.StudyPage
 import asia.iceleo.study.data.StudyApiException
+import asia.iceleo.study.data.readerKey
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -372,15 +373,20 @@ internal fun SignedInApp(
                                         if (error.problem in setOf(ApiProblem.RATE_LIMITED, ApiProblem.PLATFORM_LOGIN_REQUIRED)) break
                                     }
                                 }
-                                model.loadTaskLogs(source, taskId, more = true)
-                                if (liveStatus?.status?.terminal == true) break
+                                val terminal = liveStatus?.status?.terminal == true
+                                model.loadTaskLogs(source, taskId, more = true, afterCurrent = terminal)
+                                if (terminal) break
                                 delay(5_000)
                             }
                         }
                     }
                 }
-                val tasks = liveStatus?.let { LoadState.Ready(listOf(it)) }
-                    ?: latestState.dashboardTasks[source]?.takeUnless { it == LoadState.Idle }
+                val listedTasks = latestState.dashboardTasks[source]
+                val listedTask = (listedTasks as? LoadState.Ready)?.value?.firstOrNull { it.id == taskId }
+                val tasks = liveStatus?.let { current ->
+                    val title = if (current.title == source.title) listedTask?.title ?: current.title else current.title
+                    LoadState.Ready(listOf(current.copy(title = title)))
+                } ?: listedTasks?.takeUnless { it == LoadState.Idle }
                     ?: statusError ?: LoadState.Idle
                 DashboardTaskDetailScreen(
                     source = source,
@@ -397,6 +403,9 @@ internal fun SignedInApp(
                         { model.stopChaoxingTask(taskId) }
                     } else null,
                     stopState = stop,
+                    anotherStopInProgress = latestState.courseTaskStop?.let {
+                        it.taskId != taskId && it.result == LoadState.Loading
+                    } == true,
                 )
             }
             composable(MainTab.SERVICES.route) { ServicesScreen(openPage) }
@@ -415,7 +424,7 @@ internal fun SignedInApp(
                     state = latestState.announcements,
                     retry = { model.loadAnnouncements(force = true) },
                     openOriginal = { announcement ->
-                        val title = Uri.encode(announcement.title)
+                        val title = announcement.readerKey
                         val date = Uri.encode(announcement.publishedAt)
                         nav.navigate("announcements/article?title=$title&publishedAt=$date") { launchSingleTop = true }
                     },
@@ -515,22 +524,15 @@ internal fun SignedInApp(
                     val taskControls: (@Composable () -> Unit)? = if (source != null) {
                         {
                             val courseId = if (page.platform == LearningPlatform.ICVE) course.icveCourse?.courseId else key
+                            val taskKey = CourseTaskKey(page, key)
                             CourseTaskControls(
                                 platform = page.platform,
                                 courseId = key,
                                 enabled = !courseId.isNullOrBlank() && content is LoadState.Ready &&
                                     learning.cachedCatalogs[page.platform] == null,
-                                start = { options ->
-                                    val id = courseId ?: throw StudyApiException(ApiProblem.LEARNING_UNAVAILABLE)
-                                    val token = latestState.session.accessToken
-                                    when (page.platform) {
-                                        LearningPlatform.CHAOXING -> model.api.startChaoxingTask(token, id, options)
-                                        LearningPlatform.ZHIHUISHU -> model.api.startZhihuishuTask(token, id, options)
-                                        LearningPlatform.ICVE -> model.api.startIcveTask(token, id, options.emailNotify)
-                                    }
-                                },
+                                receipt = latestState.courseTaskReceipts[taskKey] ?: LoadState.Idle,
+                                start = { model.startCourseTask(taskKey, it) },
                                 openTask = { openTask(source, it) },
-                                onSessionExpired = { model.signOut(ApiProblem.SESSION_EXPIRED.message) },
                                 onPlatformExpired = { openPlatformLogin(page.platform) },
                             )
                         }

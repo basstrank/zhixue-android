@@ -42,10 +42,11 @@ internal fun DashboardTaskDetailScreen(
     statusWarning: String? = null,
     stopTask: (() -> Unit)? = null,
     stopState: LoadState<Unit> = LoadState.Idle,
+    anotherStopInProgress: Boolean = false,
 ) {
     val task = (tasks as? LoadState.Ready)?.value?.firstOrNull { it.id == taskId }
     val showStop = stopTask != null && task != null && !task.status.terminal && task.status != DashboardTaskStatus.STOPPING
-    val canStop = showStop && (stopState == LoadState.Idle || stopState is LoadState.Failed)
+    val canStop = showStop && !anotherStopInProgress && (stopState == LoadState.Idle || stopState is LoadState.Failed)
     var confirmStop by rememberSaveable(taskId) { mutableStateOf(false) }
     if (confirmStop && canStop) {
         AlertDialog(
@@ -84,7 +85,11 @@ internal fun DashboardTaskDetailScreen(
                             )
                             if (showStop) {
                                 OutlinedButton(onClick = { confirmStop = true }, enabled = canStop) {
-                                    Text(if (stopState == LoadState.Loading) "正在发送结束请求…" else "结束任务")
+                                    Text(when {
+                                        stopState == LoadState.Loading -> "正在发送结束请求…"
+                                        anotherStopInProgress -> "正在结束另一任务"
+                                        else -> "结束任务"
+                                    })
                                 }
                             }
                             if (!task.status.terminal) {

@@ -57,6 +57,7 @@ import asia.iceleo.study.data.DashboardTaskSource
 import asia.iceleo.study.data.DashboardTaskStatus
 import asia.iceleo.study.data.LearningPage
 import asia.iceleo.study.data.StudyPage
+import asia.iceleo.study.data.readerKey
 
 private data class ServiceLink(val title: String, val page: StudyPage)
 
@@ -383,7 +384,7 @@ private fun AnnouncementCard(announcement: Announcement, openOriginal: () -> Uni
 @Composable
 internal fun AnnouncementReader(
     state: LoadState<List<Announcement>>,
-    title: String?,
+    titleOrKey: String?,
     date: String,
     retry: () -> Unit,
 ) {
@@ -395,7 +396,10 @@ internal fun AnnouncementReader(
                 OutlinedButton(onClick = retry) { Text("重试") }
             }
             is LoadState.Ready -> {
-                val announcement = state.value.firstOrNull { it.title == title && it.publishedAt == date }
+                val announcement = remember(state.value, titleOrKey, date) {
+                    state.value.firstOrNull { it.publishedAt == date && it.readerKey == titleOrKey }
+                        ?: state.value.firstOrNull { it.title == titleOrKey && it.publishedAt == date }
+                }
                 if (announcement == null) {
                     Text("这条公告已更新，请返回公告列表。")
                     return@ScrollPage

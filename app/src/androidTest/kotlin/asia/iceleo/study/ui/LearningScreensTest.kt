@@ -269,18 +269,19 @@ class LearningScreensTest {
     fun icveCompletionEmailSettingIsForwardedWhenStartingTheSelectedCourse() {
         var submitted: CourseTaskOptions? = null
         var opened: String? = null
+        val receipt = androidx.compose.runtime.mutableStateOf<LoadState<String>>(LoadState.Idle)
         compose.setContent {
             ZhixueTheme {
                 CourseTaskControls(
                     platform = LearningPlatform.ICVE,
                     courseId = "icve-fixture-course",
                     enabled = true,
+                    receipt = receipt.value,
                     start = { options ->
                         submitted = options
-                        "fixture-task"
+                        receipt.value = LoadState.Ready("fixture-task")
                     },
                     openTask = { opened = it },
-                    onSessionExpired = {},
                     onPlatformExpired = {},
                 )
             }
@@ -305,7 +306,7 @@ class LearningScreensTest {
         var submitted: AttendanceTarget? = null
         compose.setContent {
             ZhixueTheme {
-                AttendancePrompt(submit = { selected, _, _, _ -> submitted = selected }) { open ->
+                AttendancePrompt(submit = { selected, _, _, _ -> submitted = selected; true }) { open ->
                     CourseDetailScreen(
                         course = CourseEntry("实验课", "course-key"),
                         content = LoadState.Ready(CourseContent.Attendance(listOf(

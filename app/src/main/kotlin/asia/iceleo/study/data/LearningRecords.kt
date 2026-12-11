@@ -78,6 +78,7 @@ internal sealed interface AttendanceTarget {
         val classId: String?,
         val type: ChaoxingSignType = ChaoxingSignType.NORMAL,
         val chat: ChaoxingChatActivity? = null,
+        val activityKey: String? = null,
     ) : AttendanceTarget
     data class Icve(val signId: String) : AttendanceTarget
 }
@@ -204,7 +205,7 @@ internal fun readChaoxingPendingAttendance(payload: Any): List<AttendanceEntry> 
         val courseId = if (classId != null) activity.text("courseSelector", "courseId", "rawCourseId")
             else activity.text("courseId")
         val target = if (type != null && activity.opt("actionable") != false && (courseId != null || classId != null)) {
-            AttendanceTarget.Chaoxing(courseId, classId, type)
+            AttendanceTarget.Chaoxing(courseId, classId, type, activityKey = activity.text("activeId", "activityId", "deadline"))
         } else null
         AttendanceEntry(
             title = activity.text("className", "courseName", "title") ?: "课堂签到",

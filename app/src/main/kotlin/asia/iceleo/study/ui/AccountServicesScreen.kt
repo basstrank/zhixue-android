@@ -8,6 +8,7 @@ import android.content.Intent
 import android.graphics.BitmapFactory
 import android.net.Uri
 import android.provider.OpenableColumns
+import androidx.activity.compose.LocalActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -57,6 +58,9 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.ViewModelStoreOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import asia.iceleo.study.data.AccountServicesApi
@@ -107,7 +111,12 @@ internal fun AccountServicesScreen(
             StudyPage.SHOP, StudyPage.SHOP_ORDERS ->
                 ShopScreen(service, onSessionExpired, openWallet, page == StudyPage.SHOP_ORDERS)
             StudyPage.INVITE -> InviteScreen(service, onSessionExpired)
-            StudyPage.FEEDBACK -> FeedbackScreen(service, onSessionExpired)
+            StudyPage.FEEDBACK -> {
+                val owner = checkNotNull(LocalActivity.current as? ViewModelStoreOwner)
+                val feedback: FeedbackViewModel = viewModel(viewModelStoreOwner = owner)
+                val sessionKey = remember(session) { feedbackSessionKey(session.accessToken) }
+                FeedbackScreen(service, feedback, sessionKey, onSessionExpired)
+            }
             else -> error("Unsupported account service: $page")
         }
     }
@@ -244,20 +253,25 @@ private fun InviteScreen(service: AccountServicesApi, onSessionExpired: () -> Un
     }
 }
 
-private enum class FeedbackSubmitStage { SENDING, AWAITING_CONFIRMATION }
-
 @Composable
-private fun FeedbackScreen(service: AccountServicesApi, onSessionExpired: () -> Unit) {
+private fun FeedbackScreen(
+    service: AccountServicesApi,
+    model: FeedbackViewModel,
+    sessionKey: String,
+    onSessionExpired: () -> Unit,
+) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var content by rememberSaveable { mutableStateOf("") }
     var suggestion by rememberSaveable { mutableStateOf("") }
     var attachments by remember { mutableStateOf(emptyList<StudyUpload>()) }
     var readingImages by remember { mutableStateOf(false) }
-    var submitStage by remember { mutableStateOf<FeedbackSubmitStage?>(null) }
-    val submitting = submitStage != null
     var formError by remember { mutableStateOf<String?>(null) }
-    var submitted by remember { mutableStateOf(false) }
+    val receipt by model.receipt.collectAsStateWithLifecycle()
+    val submission = receipt?.takeIf { it.sessionKey == sessionKey }?.submission
+    val submitting = submission == FeedbackSubmission.Sending || submission == FeedbackSubmission.AwaitingConfirmation
+    val canEdit = submission != null && !submitting && submission != FeedbackSubmission.Unconfirmed
+    val expireSession by rememberUpdatedState(onSessionExpired)
     var revision by remember { mutableStateOf(0) }
     var contactRevision by remember { mutableStateOf(0) }
     var selectedRecord by rememberSaveable { mutableStateOf<String?>(null) }
@@ -268,11 +282,26 @@ private fun FeedbackScreen(service: AccountServicesApi, onSessionExpired: () -> 
     val visibleHistory = loadedHistory ?: lastHistory
     val contacts = serviceState(contactRevision, onSessionExpired, fetch = service::contactInfo)
     val slots = FEEDBACK_MAX_IMAGES - attachments.size
+    LaunchedEffect(sessionKey) { model.bind(sessionKey) }
+    LaunchedEffect(submission) {
+        when (submission) {
+            FeedbackSubmission.Confirmed -> {
+                content = ""
+                suggestion = ""
+                attachments = emptyList()
+                revision++
+            }
+            FeedbackSubmission.Unconfirmed -> revision++
+            is FeedbackSubmission.Rejected -> if (submission.problem == ApiProblem.SESSION_EXPIRED) expireSession()
+            else -> Unit
+        }
+    }
+
     fun addPickedImages(uris: List<Uri>) {
         val remaining = FEEDBACK_MAX_IMAGES - attachments.size
-        if (uris.isEmpty() || readingImages || submitStage != null || remaining == 0) return
+        if (uris.isEmpty() || readingImages || !canEdit || remaining == 0) return
         formError = null
-        submitted = false
+        model.dismiss(sessionKey)
         readingImages = true
         scope.launch {
             try {
@@ -299,20 +328,20 @@ private fun FeedbackScreen(service: AccountServicesApi, onSessionExpired: () -> 
         ServiceCard {
             OutlinedTextField(
                 value = content,
-                onValueChange = { content = it.take(FEEDBACK_MAX_TEXT); submitted = false; formError = null },
+                onValueChange = { content = it.take(FEEDBACK_MAX_TEXT); model.dismiss(sessionKey); formError = null },
                 label = { Text("问题描述（必填）") },
                 minLines = 4,
                 maxLines = 8,
-                enabled = !submitting,
+                enabled = canEdit,
                 modifier = Modifier.fillMaxWidth(),
             )
             OutlinedTextField(
                 value = suggestion,
-                onValueChange = { suggestion = it.take(FEEDBACK_MAX_TEXT); submitted = false; formError = null },
+                onValueChange = { suggestion = it.take(FEEDBACK_MAX_TEXT); model.dismiss(sessionKey); formError = null },
                 label = { Text("想法建议（选填）") },
                 minLines = 2,
                 maxLines = 6,
-                enabled = !submitting,
+                enabled = canEdit,
                 modifier = Modifier.fillMaxWidth(),
             )
             Text("截图（选填，最多 3 张，超过 2 MB 会自动压缩）", style = MaterialTheme.typography.bodySmall)
@@ -321,14 +350,14 @@ private fun FeedbackScreen(service: AccountServicesApi, onSessionExpired: () -> 
                     horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     ServiceImage(image, "截图 ${index + 1}", Modifier.size(56.dp)) { decodeServiceImage(image.bytes) }
                     Text(image.name, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    TextButton(enabled = !submitting && !readingImages, onClick = {
+                    TextButton(enabled = canEdit && !readingImages, onClick = {
                         attachments = attachments.filterIndexed { position, _ -> position != index }
                         formError = null
                     }) { Text("移除截图 ${index + 1}") }
                 }
             }
             if (slots > 0) {
-                OutlinedButton(enabled = !submitting && !readingImages, onClick = {
+                OutlinedButton(enabled = canEdit && !readingImages, onClick = {
                     val imageRequest = PickVisualMediaRequest.Builder()
                         .setMediaType(ActivityResultContracts.PickVisualMedia.ImageOnly)
                     if (slots == 1) singlePicker.launch(imageRequest.build())
@@ -336,42 +365,34 @@ private fun FeedbackScreen(service: AccountServicesApi, onSessionExpired: () -> 
                 }) { Text(if (readingImages) "正在处理截图" else "添加截图") }
             }
             formError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
-            if (submitted) Text("反馈已提交", color = MaterialTheme.colorScheme.primary)
-            Button(enabled = !submitting && !readingImages, modifier = Modifier.fillMaxWidth(), onClick = {
-                if (submitStage != null || readingImages) return@Button
-                if (content.isBlank()) {
-                    formError = "请先填写问题描述"
-                    return@Button
-                }
-                submitStage = FeedbackSubmitStage.SENDING
-                formError = null
-                submitted = false
-                scope.launch {
-                    try {
-                        service.submitFeedback(content, suggestion, attachments) {
-                            submitStage = FeedbackSubmitStage.AWAITING_CONFIRMATION
-                        }
-                        content = ""
-                        suggestion = ""
-                        attachments = emptyList()
-                        submitted = true
-                        revision++
-                    } catch (error: StudyApiException) {
-                        if (error.problem == ApiProblem.SESSION_EXPIRED) onSessionExpired()
-                        formError = when (error.problem) {
-                            ApiProblem.OFFLINE, ApiProblem.NETWORK, ApiProblem.SERVER, ApiProblem.INVALID_RESPONSE,
-                            ApiProblem.RESPONSE_TOO_LARGE -> "暂未确认反馈是否提交，请先刷新我的反馈。"
-                            else -> error.message
-                        }
-                    } finally {
-                        submitStage = null
+            when (submission) {
+                FeedbackSubmission.Confirmed -> Text("反馈已提交", color = MaterialTheme.colorScheme.primary)
+                FeedbackSubmission.Unconfirmed -> {
+                    Text("暂未确认反馈是否提交，请先核对我的反馈。", color = MaterialTheme.colorScheme.error)
+                    TextButton(enabled = history is LoadState.Ready, onClick = { model.dismiss(sessionKey) }) {
+                        Text("已核对，继续编辑")
                     }
                 }
-            }) {
-                val label = when (submitStage) {
-                    FeedbackSubmitStage.SENDING -> "正在发送反馈"
-                    FeedbackSubmitStage.AWAITING_CONFIRMATION -> "正在等待服务端确认"
-                    null -> "提交反馈"
+                is FeedbackSubmission.Rejected -> Text(submission.problem.message, color = MaterialTheme.colorScheme.error)
+                else -> Unit
+            }
+            Button(
+                enabled = canEdit && !readingImages &&
+                    (submission == FeedbackSubmission.Idle || submission is FeedbackSubmission.Rejected),
+                modifier = Modifier.fillMaxWidth(),
+                onClick = {
+                    if (content.isBlank()) {
+                        formError = "请先填写问题描述"
+                        return@Button
+                    }
+                    formError = null
+                    model.submit(sessionKey, service, content, suggestion, attachments)
+                },
+            ) {
+                val label = when (submission) {
+                    FeedbackSubmission.Sending -> "正在发送反馈"
+                    FeedbackSubmission.AwaitingConfirmation -> "正在等待服务端确认"
+                    else -> "提交反馈"
                 }
                 Text(label, Modifier.semantics { liveRegion = LiveRegionMode.Polite })
             }

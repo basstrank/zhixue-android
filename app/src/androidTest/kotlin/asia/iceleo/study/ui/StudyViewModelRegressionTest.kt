@@ -11,6 +11,8 @@ import asia.iceleo.study.data.*
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.net.HttpURLConnection
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.filterIsInstance
@@ -79,6 +81,109 @@ class StudyViewModelRegressionTest {
     @After fun finish() {
         cache.allowClear?.complete(Unit)
         main { owner.viewModelStore.clear() }
+    }
+
+    @Test fun attendanceConfirmationSurvivesAnInFlightRefresh() = runBlocking {
+        val refreshing = CountDownLatch(1)
+        val releaseRefresh = CountDownLatch(1)
+        val reads = AtomicInteger()
+        val writes = AtomicInteger()
+        val activity = """{"data":[{"courseId":"course-1","type":"normal","status":"active"}]}"""
+        start { path ->
+            when (path) {
+                "/chaoxing/tasks" -> {
+                    if (reads.incrementAndGet() == 2) {
+                        refreshing.countDown()
+                        check(releaseRefresh.await(5, TimeUnit.SECONDS))
+                    }
+                    200 to activity
+                }
+                "/chaoxing/sign" -> {
+                    writes.incrementAndGet()
+                    200 to """{"success":true}"""
+                }
+                "/chaoxing/courses" -> 200 to """{"courses":[]}"""
+                "/chaoxing/history" -> 200 to """{"data":[]}"""
+                else -> error(path)
+            }
+        }
+        try {
+            main { model.loadChaoxingPendingAttendance() }
+            val initial = awaitState { it.learning.chaoxingPendingAttendance is LoadState.Ready }
+            val target = (initial.learning.chaoxingPendingAttendance as LoadState.Ready).value.single().target!!
+            main { model.loadChaoxingPendingAttendance(force = true) }
+            assertTrue(refreshing.await(5, TimeUnit.SECONDS))
+            main { model.submitAttendance(LearningPage.CHAOXING_ATTENDANCE, null, target, "test", "fixture") }
+            awaitState { it.learning.attendanceSubmission?.result is LoadState.Ready }
+            assertEquals(1, writes.get())
+        } finally {
+            releaseRefresh.countDown()
+        }
+    }
+
+    @Test fun startingACourseRetainsTheReceiptWhenAnotherCourseIsOpened() = runBlocking {
+        val submitted = CountDownLatch(1)
+        val releaseReceipt = CountDownLatch(1)
+        val writes = AtomicInteger()
+        val page = LearningPage.CHAOXING_COURSES
+        val key = CourseTaskKey(page, "81_104_207")
+        start { path ->
+            when (path) {
+                "/chaoxing/courses" -> 200 to """{"courses":[{"id":"81_104_207","name":"课程一"},{"id":"84_105_222","name":"课程二"}]}"""
+                "/course/chapters/81_104_207", "/course/chapters/84_105_222" -> 200 to """{"chapters":[]}"""
+                "/course/start" -> {
+                    writes.incrementAndGet()
+                    submitted.countDown()
+                    check(releaseReceipt.await(5, TimeUnit.SECONDS))
+                    200 to """{"task_id":"fixture-task"}"""
+                }
+                else -> error(path)
+            }
+        }
+        try {
+            main { model.loadCourses(platform) }
+            awaitState { it.learning.catalog(platform) is LoadState.Ready }
+            main { model.loadCourseDetail(page, key.courseKey) }
+            awaitState { it.learning.detail?.content is LoadState.Ready }
+            main { model.startCourseTask(key, CourseTaskOptions()) }
+            assertTrue(submitted.await(5, TimeUnit.SECONDS))
+            main {
+                model.startCourseTask(key, CourseTaskOptions())
+                model.loadCourseDetail(page, "84_105_222")
+            }
+            awaitState { it.learning.detail?.courseKey == "84_105_222" && it.learning.detail.content is LoadState.Ready }
+            releaseReceipt.countDown()
+            awaitState { it.courseTaskReceipts[key] == LoadState.Ready("fixture-task") }
+            assertEquals(1, writes.get())
+        } finally {
+            releaseReceipt.countDown()
+        }
+    }
+
+    @Test fun finalLogRefreshWaitsForTheOutstandingPage() = runBlocking {
+        val firstRead = CountDownLatch(1)
+        val releaseRead = CountDownLatch(1)
+        val reads = AtomicInteger()
+        val source = DashboardTaskSource.CHAOXING
+        start { path ->
+            check(path == "/course/logs/task-1")
+            if (reads.incrementAndGet() == 1) {
+                firstRead.countDown()
+                check(releaseRead.await(5, TimeUnit.SECONDS))
+                200 to """{"data":["正在运行"],"cursor":1}"""
+            } else 200 to """{"data":["执行结束"],"cursor":2}"""
+        }
+        try {
+            main { model.loadTaskLogs(source, "task-1") }
+            assertTrue(firstRead.await(5, TimeUnit.SECONDS))
+            main { model.loadTaskLogs(source, "task-1", more = true, afterCurrent = true) }
+            releaseRead.countDown()
+            val state = awaitState { it.taskLogs?.cursor == 2L }
+            assertEquals(listOf("正在运行", "执行结束"), state.taskLogs?.entries?.map { it.message })
+            assertEquals(2, reads.get())
+        } finally {
+            releaseRead.countDown()
+        }
     }
 
     @Test fun detailDenialInvalidatesTheOfflineCatalog() = runBlocking {

@@ -16,6 +16,7 @@ import asia.iceleo.study.data.AttendanceStatus
 import asia.iceleo.study.data.AttendanceTarget
 import asia.iceleo.study.data.CourseContent
 import asia.iceleo.study.data.CourseEntry
+import asia.iceleo.study.data.CourseTaskOptions
 import asia.iceleo.study.data.DashboardTask
 import asia.iceleo.study.data.DashboardTaskLog
 import asia.iceleo.study.data.DashboardTaskSource
@@ -78,10 +79,12 @@ internal sealed interface SessionState {
         val recharge: RechargeState = RechargeState(),
         val taskLogs: TaskLogs? = null,
         val courseTaskStop: CourseTaskStop? = null,
+        val courseTaskReceipts: Map<CourseTaskKey, LoadState<String>> = emptyMap(),
     ) : SessionState
 }
 
 internal data class CourseTaskStop(val taskId: String, val result: LoadState<Unit>)
+internal data class CourseTaskKey(val page: LearningPage, val courseKey: String)
 
 internal data class WalletHistory(
     val ledger: LoadState<List<PointsEntry>> = LoadState.Idle,
@@ -139,13 +142,25 @@ internal data class AttendanceSubmission(
     val target: AttendanceTarget,
     val result: LoadState<AttendanceResult>,
 ) {
+    val unconfirmed: Boolean
+        get() = (result as? LoadState.Failed)?.problem in
+            setOf(ApiProblem.NETWORK, ApiProblem.SERVER, ApiProblem.INVALID_RESPONSE)
+
     fun blocks(target: AttendanceTarget): Boolean = this.target == target && when (result) {
         LoadState.Loading -> true
         is LoadState.Ready -> result.value.signed
-        is LoadState.Failed -> result.problem in setOf(ApiProblem.NETWORK, ApiProblem.SERVER, ApiProblem.INVALID_RESPONSE)
+        is LoadState.Failed -> unconfirmed
         else -> false
     }
 }
+
+private fun LearningState.reconcileAttendance(
+    pending: AttendanceSubmission?,
+    entries: List<AttendanceEntry>?,
+): LearningState = if (pending != null && pending == attendanceSubmission && entries?.any {
+        it.target == pending.target && it.status == AttendanceStatus.NOT_SIGNED
+    } == true
+) copy(attendanceSubmission = null) else this
 
 internal sealed interface PlatformLoginResult {
     data object Authorized : PlatformLoginResult
@@ -174,7 +189,9 @@ internal class StudyViewModel(
     private var walletOrdersRequest: Job? = null
     private var dashboardRequest: Job? = null
     private var taskLogRequest: Job? = null
+    private var finalTaskLogRead: Pair<DashboardTaskSource, String>? = null
     private var courseStopRequest: Job? = null
+    private val courseTaskCreationRequests = mutableMapOf<CourseTaskKey, Job>()
     private var tiersRequest: Job? = null
     private var redemptionRequest: Job? = null
     private val catalogRequests = mutableMapOf<LearningPlatform, Job>()
@@ -312,11 +329,16 @@ internal class StudyViewModel(
         }
     }
 
-    fun loadTaskLogs(source: DashboardTaskSource, taskId: String, more: Boolean = false) {
+    fun loadTaskLogs(source: DashboardTaskSource, taskId: String, more: Boolean = false, afterCurrent: Boolean = false) {
         val current = mutableState.value as? SessionState.SignedIn ?: return
         if (source.logPath == null) return
         val previous = current.taskLogs?.takeIf { it.matches(source, taskId) }
-        if (previous != null && (previous.loading || !more)) return
+        if (previous?.loading == true) {
+            if (afterCurrent) finalTaskLogRead = source to taskId
+            return
+        }
+        if (previous != null && !more) return
+        finalTaskLogRead = null
         taskLogRequest?.cancel()
         val loading = (previous ?: TaskLogs(source, taskId)).copy(loading = true, message = null)
         updateSignedIn { it.copy(taskLogs = loading) }
@@ -335,6 +357,41 @@ internal class StudyViewModel(
                     else -> loading
                 }
                 state.copy(taskLogs = logs)
+            }
+            if (isActiveSession(current.session) && finalTaskLogRead == (source to taskId)) {
+                finalTaskLogRead = null
+                loadTaskLogs(source, taskId, more = true)
+            }
+        }
+    }
+
+    fun startCourseTask(key: CourseTaskKey, options: CourseTaskOptions) {
+        val current = mutableState.value as? SessionState.SignedIn ?: return
+        if (key.page.attendance || courseTaskCreationRequests[key]?.isActive == true ||
+            key.page.platform in current.learning.cachedCatalogs
+        ) return
+        val course = current.learning.course(key.page.platform, key.courseKey) ?: return
+        val courseId = if (key.page.platform == LearningPlatform.ICVE) course.icveCourse?.courseId else key.courseKey
+        if (courseId.isNullOrBlank()) return
+        val detail = current.learning.detail
+        if (detail?.page != key.page || detail.courseKey != key.courseKey || detail.content !is LoadState.Ready) return
+        val previous = current.courseTaskReceipts[key]
+        if ((previous as? LoadState.Failed)?.problem in setOf(ApiProblem.NETWORK, ApiProblem.SERVER, ApiProblem.INVALID_RESPONSE)) return
+
+        updateSignedIn { it.copy(courseTaskReceipts = it.courseTaskReceipts + (key to LoadState.Loading)) }
+        courseTaskCreationRequests[key] = viewModelScope.launch {
+            loadAuthenticated({
+                val token = current.session.accessToken
+                when (key.page.platform) {
+                    LearningPlatform.CHAOXING -> api.startChaoxingTask(token, courseId, options)
+                    LearningPlatform.ZHIHUISHU -> api.startZhihuishuTask(token, courseId, options)
+                    LearningPlatform.ICVE -> api.startIcveTask(token, courseId, options.emailNotify)
+                }
+            }) { state, result ->
+                val receipt = if (result is LoadState.Failed &&
+                    result.problem in setOf(ApiProblem.NETWORK, ApiProblem.SERVER, ApiProblem.INVALID_RESPONSE)
+                ) result.copy(message = "暂未确认任务是否创建，请先查看任务记录。") else result
+                state.copy(courseTaskReceipts = state.courseTaskReceipts + (key to receipt))
             }
         }
     }
@@ -479,10 +536,15 @@ internal class StudyViewModel(
         if (chaoxingPendingRequest?.isActive == true ||
             (!force && current.learning.chaoxingPendingAttendance != LoadState.Idle)
         ) return
-        updateSignedIn { it.copy(learning = it.learning.copy(chaoxingPendingAttendance = LoadState.Loading)) }
+        val pending = current.learning.attendanceSubmission?.takeIf { it.unconfirmed &&
+            it.page == LearningPage.CHAOXING_ATTENDANCE && (it.target as? AttendanceTarget.Chaoxing)?.chat == null }
+        if (current.learning.chaoxingPendingAttendance !is LoadState.Ready) {
+            updateSignedIn { it.copy(learning = it.learning.copy(chaoxingPendingAttendance = LoadState.Loading)) }
+        }
         chaoxingPendingRequest = viewModelScope.launch {
             loadAuthenticated({ api.chaoxingPendingAttendance(current.session.accessToken) }, LearningPlatform.CHAOXING) { state, result ->
-                state.copy(learning = state.learning.copy(chaoxingPendingAttendance = result))
+                state.copy(learning = state.learning.copy(chaoxingPendingAttendance = result)
+                    .reconcileAttendance(pending, (result as? LoadState.Ready)?.value))
             }
         }
     }
@@ -490,10 +552,15 @@ internal class StudyViewModel(
     fun loadChaoxingChatAttendance() {
         val current = mutableState.value as? SessionState.SignedIn ?: return
         if (chaoxingChatRequest?.isActive == true) return
-        updateSignedIn { it.copy(learning = it.learning.copy(chaoxingChatAttendance = LoadState.Loading)) }
+        val pending = current.learning.attendanceSubmission?.takeIf { it.unconfirmed &&
+            it.page == LearningPage.CHAOXING_ATTENDANCE && (it.target as? AttendanceTarget.Chaoxing)?.chat != null }
+        if (current.learning.chaoxingChatAttendance !is LoadState.Ready) {
+            updateSignedIn { it.copy(learning = it.learning.copy(chaoxingChatAttendance = LoadState.Loading)) }
+        }
         chaoxingChatRequest = viewModelScope.launch {
             loadAuthenticated({ api.chaoxingChatAttendance(current.session.accessToken) }, LearningPlatform.CHAOXING) { state, result ->
-                state.copy(learning = state.learning.copy(chaoxingChatAttendance = result))
+                state.copy(learning = state.learning.copy(chaoxingChatAttendance = result)
+                    .reconcileAttendance(pending, (result as? LoadState.Ready)?.value))
             }
         }
     }
@@ -505,11 +572,11 @@ internal class StudyViewModel(
         username: String,
         password: String,
         proof: AttendanceProof = AttendanceProof.None,
-    ) {
-        val current = mutableState.value as? SessionState.SignedIn ?: return
-        if (attendanceSubmissionRequest?.isActive == true || !page.attendance) return
+    ): Boolean {
+        val current = mutableState.value as? SessionState.SignedIn ?: return false
+        if (attendanceSubmissionRequest?.isActive == true || !page.attendance) return false
         val previous = current.learning.attendanceSubmission
-        if (previous?.page == page && previous.courseKey == courseKey && previous.blocks(target)) return
+        if (previous?.page == page && previous.courseKey == courseKey && previous.blocks(target)) return false
         val course = courseKey?.let { current.learning.course(page.platform, it)?.icveCourse }
         val entries = if (page == LearningPage.CHAOXING_ATTENDANCE) {
             val activities = if ((target as? AttendanceTarget.Chaoxing)?.chat != null) {
@@ -520,7 +587,7 @@ internal class StudyViewModel(
             val detail = current.learning.detail?.takeIf { it.page == page && it.courseKey == courseKey }
             ((detail?.content as? LoadState.Ready)?.value as? CourseContent.Attendance)?.entries
         }
-        if (entries?.none { it.status == AttendanceStatus.NOT_SIGNED && it.target == target } != false) return
+        if (entries?.any { it.status == AttendanceStatus.NOT_SIGNED && it.target == target } != true) return false
         val submission = AttendanceSubmission(page, courseKey, target, LoadState.Loading)
         updateSignedIn { it.copy(learning = it.learning.copy(attendanceSubmission = submission)) }
         attendanceSubmissionRequest = viewModelScope.launch {
@@ -551,6 +618,7 @@ internal class StudyViewModel(
                 if (active?.page == page && active.courseKey == courseKey) loadCourseDetail(page, courseKey)
             }
         }
+        return true
     }
 
     fun resetPlatformLogin() {
@@ -611,7 +679,13 @@ internal class StudyViewModel(
         val loading = CourseDetail(page, key, LoadState.Loading)
         if (courseRequest?.isActive == true && current.learning.detail == loading) return
         courseRequest?.cancel()
-        updateSignedIn { it.copy(learning = it.learning.copy(detail = loading)) }
+        val pending = current.learning.attendanceSubmission?.takeIf {
+            page.attendance && it.unconfirmed && it.page == page && it.courseKey == key
+        }
+        val visibleDetail = current.learning.detail?.takeIf {
+            page.attendance && it.page == page && it.courseKey == key && it.content is LoadState.Ready
+        }
+        if (visibleDetail == null) updateSignedIn { it.copy(learning = it.learning.copy(detail = loading)) }
         courseRequest = viewModelScope.launch {
             loadAuthenticated(
                 request = {
@@ -625,7 +699,9 @@ internal class StudyViewModel(
                 },
                 platform = page.platform,
             ) { state, result ->
-                state.copy(learning = state.learning.copy(detail = loading.copy(content = result)))
+                val entries = ((result as? LoadState.Ready)?.value as? CourseContent.Attendance)?.entries
+                state.copy(learning = state.learning.copy(detail = loading.copy(content = result))
+                    .reconcileAttendance(pending, entries))
             }
         }
     }
@@ -638,7 +714,10 @@ internal class StudyViewModel(
         walletOrdersRequest?.cancel()
         dashboardRequest?.cancel()
         taskLogRequest?.cancel()
+        finalTaskLogRead = null
         courseStopRequest?.cancel()
+        courseTaskCreationRequests.values.forEach { it.cancel() }
+        courseTaskCreationRequests.clear()
         tiersRequest?.cancel()
         redemptionRequest?.cancel()
         catalogRequests.values.forEach { it.cancel() }
@@ -696,6 +775,7 @@ internal class StudyViewModel(
                     else learning.chaoxingPendingAttendance,
                 chaoxingChatAttendance = if (platform == LearningPlatform.CHAOXING) denied ?: LoadState.Idle
                     else learning.chaoxingChatAttendance,
+                attendanceSubmission = learning.attendanceSubmission?.takeUnless { it.page.platform == platform },
                 detail = if (detail?.page?.platform == platform) denied?.let { detail.copy(content = it) } else detail,
             ))
         }

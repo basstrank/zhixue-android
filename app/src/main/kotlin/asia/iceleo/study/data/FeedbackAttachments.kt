@@ -18,7 +18,6 @@ import java.util.Locale
 private const val MAX_SOURCE_BYTES = 64 * 1024 * 1024
 private const val MAX_SOURCE_PIXELS = 64L * 1024 * 1024
 private const val MAX_SOURCE_EDGE = 16_384
-private const val VALIDATION_EDGE = 512
 private const val COMPRESSION_EDGE = 2_048
 private const val COMPRESSION_ATTEMPTS = 5
 
@@ -41,15 +40,14 @@ internal fun prepareFeedbackUpload(input: InputStream, cacheDir: File, originalN
         }
         if (sourceSize == 0) throw FeedbackImageException("无法读取截图")
 
-        val keepOriginal = sourceSize <= FEEDBACK_MAX_IMAGE_BYTES
-        val maxEdge = if (keepOriginal) VALIDATION_EDGE else COMPRESSION_EDGE
         val (bitmap, mime) = if (Build.VERSION.SDK_INT >= 28) {
-            decodeFeedbackImage(source, maxEdge)
+            decodeFeedbackImage(source)
         } else {
-            decodeLegacyFeedbackImage(source, maxEdge, applyOrientation = !keepOriginal)
+            decodeLegacyFeedbackImage(source)
         }
         val bytes = try {
-            if (keepOriginal) source.readBytes() else compressFeedbackImage(bitmap, mime)
+            // Re-encode every attachment so source metadata is never uploaded.
+            compressFeedbackImage(bitmap, mime)
         } finally {
             bitmap.recycle()
         }
@@ -60,38 +58,38 @@ internal fun prepareFeedbackUpload(input: InputStream, cacheDir: File, originalN
 }
 
 @TargetApi(28)
-private fun decodeFeedbackImage(source: File, maxEdge: Int): Pair<Bitmap, String> {
+private fun decodeFeedbackImage(source: File): Pair<Bitmap, String> {
     var mime = ""
     val bitmap = ImageDecoder.decodeBitmap(ImageDecoder.createSource(source)) { decoder, info, _ ->
         mime = requireFeedbackMime(info.mimeType)
         decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
         decoder.setTargetColorSpace(ColorSpace.get(ColorSpace.Named.SRGB))
-        decoder.setTargetSampleSize(feedbackSampleSize(info.size.width, info.size.height, maxEdge))
+        decoder.setTargetSampleSize(feedbackSampleSize(info.size.width, info.size.height))
     }
     return bitmap to mime
 }
 
-private fun decodeLegacyFeedbackImage(source: File, maxEdge: Int, applyOrientation: Boolean): Pair<Bitmap, String> {
+private fun decodeLegacyFeedbackImage(source: File): Pair<Bitmap, String> {
     val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
     BitmapFactory.decodeFile(source.path, options)
     val mime = requireFeedbackMime(options.outMimeType)
-    options.inSampleSize = feedbackSampleSize(options.outWidth, options.outHeight, maxEdge)
+    options.inSampleSize = feedbackSampleSize(options.outWidth, options.outHeight)
     options.inJustDecodeBounds = false
     options.inPreferredConfig = Bitmap.Config.ARGB_8888
     options.inPreferredColorSpace = ColorSpace.get(ColorSpace.Named.SRGB)
     val bitmap = BitmapFactory.decodeFile(source.path, options) ?: throw FeedbackImageException("无法读取截图")
-    return (if (applyOrientation && mime == "image/jpeg") orientLegacyJpeg(bitmap, source) else bitmap) to mime
+    return (if (mime == "image/jpeg") orientLegacyJpeg(bitmap, source) else bitmap) to mime
 }
 
 private fun requireFeedbackMime(mime: String?): String = mime?.takeIf { it in feedbackImageTypes }
     ?: throw FeedbackImageException("截图需要为 JPEG、PNG 或 WebP 格式")
 
-private fun feedbackSampleSize(width: Int, height: Int, maxEdge: Int): Int {
+private fun feedbackSampleSize(width: Int, height: Int): Int {
     if (width <= 0 || height <= 0) throw FeedbackImageException("无法读取截图")
     val edge = maxOf(width, height)
     if (edge > MAX_SOURCE_EDGE || width.toLong() * height > MAX_SOURCE_PIXELS) throw sourceTooLarge()
     var sample = 1
-    while (edge > maxEdge * sample) sample *= 2
+    while (edge > COMPRESSION_EDGE * sample) sample *= 2
     return sample
 }
 

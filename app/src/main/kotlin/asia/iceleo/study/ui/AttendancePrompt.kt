@@ -39,7 +39,7 @@ import kotlinx.coroutines.launch
 
 @Composable
 internal fun AttendancePrompt(
-    submit: (AttendanceTarget, String, String, AttendanceProof) -> Unit,
+    submit: (AttendanceTarget, String, String, AttendanceProof) -> Boolean,
     content: @Composable ((AttendanceEntry) -> Unit) -> Unit,
 ) {
     var selected by remember { mutableStateOf<AttendanceEntry?>(null) }
@@ -150,8 +150,8 @@ internal fun AttendancePrompt(
                         evidence = AttendanceProof.None
                         evidenceNotice = "位置已过期，请重新定位。"
                     } else {
-                        submit(target, username, password, evidence)
-                        selected = null
+                        if (submit(target, username, password, evidence)) selected = null
+                        else evidenceNotice = "活动状态已变化，或已有签到正在提交。请核对活动后再试。"
                     }
                 },
             ) { Text("确认签到") }

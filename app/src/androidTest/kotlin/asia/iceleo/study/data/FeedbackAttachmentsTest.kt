@@ -2,6 +2,7 @@ package asia.iceleo.study.data
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.media.ExifInterface
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import java.io.ByteArrayOutputStream
@@ -9,9 +10,9 @@ import java.io.IOException
 import java.nio.ByteBuffer
 import java.util.zip.CRC32
 import kotlin.random.Random
-import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -26,7 +27,7 @@ class FeedbackAttachmentsTest {
 
     @Suppress("DEPRECATION")
     @Test
-    fun keepsSmallSupportedImagesByteForByte() {
+    fun preservesTheFormatAndDimensionsOfSmallSupportedImages() {
         val cases = listOf(
             Triple(Bitmap.CompressFormat.JPEG, "相机.JPEG", "image/jpeg"),
             Triple(Bitmap.CompressFormat.PNG, "截图.png", "image/png"),
@@ -37,9 +38,13 @@ class FeedbackAttachmentsTest {
 
             val upload = original.inputStream().use { prepareFeedbackUpload(it, cache.root, name) }
 
-            assertArrayEquals(original, upload.bytes)
+            val info = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(upload.bytes, 0, upload.bytes.size, info)
+            assertEquals(32, info.outWidth)
+            assertEquals(32, info.outHeight)
             assertEquals(name, upload.name)
             assertEquals(mime, upload.mimeType)
+            assertEquals(mime, info.outMimeType)
         }
     }
 
@@ -49,13 +54,12 @@ class FeedbackAttachmentsTest {
 
         val upload = original.inputStream().use { prepareFeedbackUpload(it, cache.root, "截图.jpg") }
 
-        assertArrayEquals(original, upload.bytes)
         assertEquals("截图.png", upload.name)
         assertEquals("image/png", upload.mimeType)
     }
 
     @Test
-    fun keepsPngAtExactlyTwoMebibytes() {
+    fun stripsPngTextMetadataAtExactlyTwoMebibytes() {
         val png = encodeImage(32, Bitmap.CompressFormat.PNG)
         val limit = 2 * 1024 * 1024
         val chunkType = "tEXt".encodeToByteArray()
@@ -74,7 +78,29 @@ class FeedbackAttachmentsTest {
 
         val upload = original.inputStream().use { prepareFeedbackUpload(it, cache.root, "截图.png") }
 
-        assertArrayEquals(original, upload.bytes)
+        assertTrue(upload.bytes.size < limit)
+    }
+
+    @Test
+    fun stripsJpegExifAndPreservesDisplayOrientation() {
+        val source = cache.newFile("photo.jpg")
+        source.writeBytes(encodeImage(32, Bitmap.CompressFormat.JPEG, height = 16))
+        ExifInterface(source.path).apply {
+            setAttribute(ExifInterface.TAG_IMAGE_DESCRIPTION, "Private attachment description")
+            setAttribute(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_ROTATE_90.toString())
+            saveAttributes()
+        }
+
+        val upload = source.inputStream().use { prepareFeedbackUpload(it, cache.root, source.name) }
+
+        val result = ExifInterface(upload.bytes.inputStream())
+        assertNull(result.getAttribute(ExifInterface.TAG_IMAGE_DESCRIPTION))
+        val orientation = result.getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_UNDEFINED)
+        assertTrue(orientation == ExifInterface.ORIENTATION_UNDEFINED || orientation == ExifInterface.ORIENTATION_NORMAL)
+        val info = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(upload.bytes, 0, upload.bytes.size, info)
+        assertEquals(16, info.outWidth)
+        assertEquals(32, info.outHeight)
     }
 
     @Test
@@ -105,10 +131,10 @@ class FeedbackAttachmentsTest {
         }
     }
 
-    private fun encodeImage(edge: Int, format: Bitmap.CompressFormat): ByteArray {
+    private fun encodeImage(edge: Int, format: Bitmap.CompressFormat, height: Int = edge): ByteArray {
         val random = Random(17)
-        val colors = IntArray(edge * edge) { random.nextInt() }
-        val bitmap = Bitmap.createBitmap(colors, edge, edge, Bitmap.Config.ARGB_8888)
+        val colors = IntArray(edge * height) { random.nextInt() }
+        val bitmap = Bitmap.createBitmap(colors, edge, height, Bitmap.Config.ARGB_8888)
         return try {
             ByteArrayOutputStream().use { output ->
                 assertTrue(bitmap.compress(format, 90, output))

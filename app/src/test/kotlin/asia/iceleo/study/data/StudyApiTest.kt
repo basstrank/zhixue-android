@@ -18,6 +18,14 @@ class StudyApiTest {
     private lateinit var api: StudyApi
 
     @Test
+    fun conflictingCourseStartStillPointsToTheExistingTask() {
+        respond(409, """{"detail":"active task already exists"}""")
+        assertProblem(ApiProblem.COURSE_TASK_ACTIVE) {
+            api.startChaoxingTask("test-session", "12_34", CourseTaskOptions())
+        }
+    }
+
+    @Test
     fun sendsOneStopRequestForTheSelectedChaoxingTask() = runBlocking {
         respond(204, "")
         api.stopChaoxingTask("test-session", "task 42")
@@ -582,6 +590,13 @@ class StudyApiTest {
     }
 
     @Test
+    fun rejectsRedemptionWithFalseStatusEvenWhenPointsArePresent() {
+        respond(200, """{"status":false,"points":200}""")
+
+        assertProblem(ApiProblem.REDEMPTION_REJECTED) { api.redeemPoints("test-session", "invalid-code") }
+    }
+
+    @Test
     fun ambiguousRedemptionResponseTellsTheUserToCheckTheWallet() {
         respond(503, """{"detail":"Service unavailable"}""")
         respond(200, """{"success":true}""")
@@ -742,6 +757,16 @@ class StudyApiTest {
 
         respond(401, """{"detail":{"code":"AUTH_TOKEN_EXPIRED"}}""")
         assertProblem(ApiProblem.SESSION_EXPIRED) { api.chaoxingAttendance("test-session") }
+    }
+
+    @Test
+    fun invalidStudyTokenExpiresTheStudySessionOnLearningRequests() {
+        respond(401, """{"detail":{"code":"AUTH_INVALID_TOKEN"}}""")
+        respond(200, """{"error_code":"AUTH_INVALID_TOKEN","logged_in":false}""")
+
+        repeat(2) {
+            assertProblem(ApiProblem.SESSION_EXPIRED) { api.chaoxingAttendance("test-session") }
+        }
     }
 
     @Test

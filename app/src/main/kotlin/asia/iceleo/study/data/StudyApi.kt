@@ -57,6 +57,7 @@ internal enum class ApiProblem(val message: String) {
     PLATFORM_LOGIN_REQUIRED("请先登录对应的学习平台账号。"),
     LEARNING_ACCESS("平台授权不可用，请检查平台账号授权后重试。"),
     LEARNING_UNAVAILABLE("平台暂未提供这门课程的内容。"),
+    COURSE_TASK_ACTIVE("已有任务在运行，请返回任务记录查看。"),
     PLATFORM_LOGIN_FAILED("平台未接受登录，请核对账号和密码后重试。"),
     QR_LOGIN_EXPIRED("二维码已失效，请重新生成。"),
     QR_LOGIN_FAILED("扫码授权未完成，请重新生成二维码后重试。"),
@@ -215,7 +216,9 @@ internal class StudyApi(
             val response = request("/points/redeem", token, body = JSONObject().put("code", code), fixedLengthBody = true)
                 as? JSONObject ?: throw StudyApiException(ApiProblem.INVALID_RESPONSE)
             if (response.expiredStudySession()) throw StudyApiException(ApiProblem.SESSION_EXPIRED)
-            if (!response.optBoolean("success", true)) throw StudyApiException(ApiProblem.REDEMPTION_REJECTED)
+            if (!response.optBoolean("success", true) || response.opt("status") == false) {
+                throw StudyApiException(ApiProblem.REDEMPTION_REJECTED)
+            }
             val points = readAmount(response.opt("points"))
             if (points.signum() <= 0) throw StudyApiException(ApiProblem.INVALID_RESPONSE)
             points
@@ -297,8 +300,12 @@ internal class StudyApi(
     }
 
     private suspend fun startCourseTask(path: String, token: String, body: JSONObject): String {
-        val response = learningRequest(path, token, body) as? JSONObject
-            ?: throw StudyApiException(ApiProblem.INVALID_RESPONSE)
+        val response = try {
+            learningRequest(path, token, body) as? JSONObject ?: throw StudyApiException(ApiProblem.INVALID_RESPONSE)
+        } catch (error: StudyApiException) {
+            if (error.httpStatus != 409) throw error
+            throw StudyApiException(ApiProblem.COURSE_TASK_ACTIVE, error.httpStatus)
+        }
         val id = response.opt("task_id") ?: response.optJSONObject("data")?.opt("task_id")
         return (if (id is String || id is Number) id.toString() else "")
             .takeIf { it.isNotBlank() && it.length <= 160 && it != "." && it != ".." }
@@ -624,13 +631,13 @@ private fun JSONObject.requiresPlatformLogin(): Boolean =
         errorMessage()?.let { platformLoginMessage.containsMatchIn(it) } == true
 
 private fun JSONObject.expiredStudySession(legacy401: Boolean = false): Boolean {
-    errorCode()?.let { return it == "AUTH_TOKEN_EXPIRED" }
+    errorCode()?.let { return it == "AUTH_TOKEN_EXPIRED" || it == "AUTH_INVALID_TOKEN" }
     return legacy401 && errorMessage()?.trimEnd('.', '!')?.lowercase() in legacyStudySessionErrors
 }
 
-private fun JSONObject.errorCode(): String? =
-    (opt("code") as? String)?.takeIf(String::isNotBlank)
-        ?: (optJSONObject("detail")?.opt("code") as? String)?.takeIf(String::isNotBlank)
+private fun JSONObject.errorCode(): String? = sequenceOf(this, optJSONObject("detail"))
+    .filterNotNull().flatMap { sequenceOf(it.opt("code"), it.opt("error_code")) }
+    .filterIsInstance<String>().firstOrNull(String::isNotBlank)
 
 private fun JSONObject.errorMessage(): String? = sequenceOf(
     opt("message"), opt("detail"), optJSONObject("detail")?.opt("message"), opt("error"),

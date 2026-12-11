@@ -30,6 +30,28 @@ import org.junit.runner.RunWith
 @RunWith(AndroidJUnit4::class)
 class SessionPersistenceTest {
     @Test
+    fun aStaleSessionFileCannotRestoreTheAccountAfterSignOut() = runBlocking {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val name = "fixture-invalidated-session"
+        val store = EncryptedStudySessionStore(context, name)
+        val path = File(context.noBackupFilesDir, name)
+        try {
+            assertTrue(store.save(SavedStudySession("fixture@example.com", StudySession("old-token", null))))
+            val stale = path.readBytes()
+            assertTrue(store.clear())
+            path.writeBytes(stale)
+
+            val reopened = EncryptedStudySessionStore(context, name)
+            assertNull(reopened.load())
+            assertTrue(reopened.save(SavedStudySession("fixture@example.com", StudySession("new-token", null))))
+            assertEquals("new-token", reopened.load()?.session?.accessToken)
+        } finally {
+            store.clear()
+        }
+        Unit
+    }
+
+    @Test
     fun restoresEncryptedSessionAndOfflineCoursesAndClearsBothOnSignOut() = runBlocking {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val context = instrumentation.targetContext

@@ -34,8 +34,11 @@ internal class EncryptedStudySessionStore(
     private val path = File(context.noBackupFilesDir, name)
     private val file = AtomicFile(path)
     private val keyAlias = "${context.packageName}.$name"
+    private val invalidation = context.getSharedPreferences("study-session-invalidations", Context.MODE_PRIVATE)
+    private val invalidationKey = name
 
     override suspend fun load(): SavedStudySession? = accessStorage(null) {
+        if (invalidation.getBoolean(invalidationKey, false)) return@accessStorage null
         val stored = file.openRead().use { input ->
             if (input.available() > MAX_CACHE_SIZE) throw IOException("Invalid session cache size")
             JSONObject(input.readBytes().toString(Charsets.UTF_8))
@@ -72,15 +75,21 @@ internal class EncryptedStudySessionStore(
             file.failWrite(output)
             throw error
         }
-        file.readFully().contentEquals(encoded)
+        file.readFully().contentEquals(encoded) && invalidation.edit().remove(invalidationKey).commit()
     }
 
     override suspend fun clear(): Boolean = accessStorage(false) {
-        file.delete()
-        if (path.exists() || File(path.path + ".bak").exists()) {
-            keyStore().deleteEntry(keyAlias)
+        val invalidated = invalidation.edit().putBoolean(invalidationKey, true).commit()
+        try {
+            file.delete()
+            if (path.exists() || File(path.path + ".bak").exists() || File(path.path + ".new").exists()) {
+                keyStore().deleteEntry(keyAlias)
+            }
+            true
+        } catch (error: Exception) {
+            if (!invalidated || !error.isStorageFailure()) throw error
+            true
         }
-        true
     }
 
     private fun encryptionKey(): SecretKey {
@@ -106,11 +115,7 @@ internal class EncryptedStudySessionStore(
                 try {
                     operation()
                 } catch (error: Exception) {
-                    when (error) {
-                        is IOException, is GeneralSecurityException, is ProviderException,
-                        is SecurityException, is JSONException, is IllegalArgumentException -> fallback
-                        else -> throw error
-                    }
+                    if (error.isStorageFailure()) fallback else throw error
                 }
             }
         }
@@ -122,3 +127,6 @@ internal class EncryptedStudySessionStore(
         val cacheLock = Any()
     }
 }
+
+private fun Exception.isStorageFailure(): Boolean = this is IOException || this is GeneralSecurityException ||
+    this is ProviderException || this is SecurityException || this is JSONException || this is IllegalArgumentException
