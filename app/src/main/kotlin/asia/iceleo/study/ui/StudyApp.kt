@@ -55,7 +55,6 @@ import asia.iceleo.study.data.ApiProblem
 import asia.iceleo.study.data.DashboardTask
 import asia.iceleo.study.data.DashboardTaskLog
 import asia.iceleo.study.data.DashboardTaskSource
-import asia.iceleo.study.data.DashboardTaskStatus
 import asia.iceleo.study.data.LearningPage
 import asia.iceleo.study.data.LearningPlatform
 import asia.iceleo.study.data.StudyPage
@@ -327,6 +326,12 @@ internal fun SignedInApp(
                 var statusMessages by remember(source, taskId) { mutableStateOf(emptyList<DashboardTaskLog>()) }
                 var statusError by remember(source, taskId) { mutableStateOf<LoadState.Failed?>(null) }
                 var refreshVersion by remember(source, taskId) { mutableIntStateOf(0) }
+                val stop = latestState.courseTaskStop?.takeIf {
+                    source == DashboardTaskSource.CHAOXING && it.taskId == taskId
+                }?.result ?: LoadState.Idle
+                LaunchedEffect(stop) {
+                    if (stop is LoadState.Ready || stop is LoadState.Failed) refreshVersion++
+                }
                 LaunchedEffect(source, taskId) {
                     if (latestState.dashboardTasks[source] == null) model.loadDashboardTasks()
                     model.loadTaskLogs(source, taskId)
@@ -334,10 +339,12 @@ internal fun SignedInApp(
                 if (source.statusPath != null) {
                     LaunchedEffect(lifecycle, source, taskId, latestState.session, refreshVersion) {
                         lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                            var missingStatusCount = 0
                             while (true) {
                                 try {
                                     val status = model.api.courseTaskStatus(latestState.session.accessToken, source, taskId)
                                     liveStatus = status
+                                    missingStatusCount = 0
                                     if (source == DashboardTaskSource.ZHIHUISHU) {
                                         val message = status.statusMessage
                                         if (message != null && message != statusMessages.lastOrNull()?.message) {
@@ -351,16 +358,22 @@ internal fun SignedInApp(
                                         model.signOut(error.problem.message)
                                         break
                                     }
-                                    statusError = LoadState.Failed(error.problem.message, error.problem)
-                                    if (error.problem in setOf(ApiProblem.RATE_LIMITED, ApiProblem.PLATFORM_LOGIN_REQUIRED) ||
-                                        error.httpStatus == 404
-                                    ) break
+                                    if (error.httpStatus == 404) {
+                                        missingStatusCount++
+                                        val canRetry = source == DashboardTaskSource.CHAOXING && missingStatusCount < 3
+                                        statusError = LoadState.Failed(
+                                            if (canRetry) "任务状态暂未同步，正在重试。" else "服务器暂未找到此任务的状态，可手动刷新。",
+                                            error.problem,
+                                        )
+                                        if (!canRetry) break
+                                    } else {
+                                        missingStatusCount = 0
+                                        statusError = LoadState.Failed(error.problem.message, error.problem)
+                                        if (error.problem in setOf(ApiProblem.RATE_LIMITED, ApiProblem.PLATFORM_LOGIN_REQUIRED)) break
+                                    }
                                 }
                                 model.loadTaskLogs(source, taskId, more = true)
-                                if (liveStatus?.status in setOf(
-                                        DashboardTaskStatus.COMPLETED, DashboardTaskStatus.CANCELLED, DashboardTaskStatus.FAILED,
-                                    )
-                                ) break
+                                if (liveStatus?.status?.terminal == true) break
                                 delay(5_000)
                             }
                         }
@@ -380,6 +393,10 @@ internal fun SignedInApp(
                     refreshLogs = { model.loadTaskLogs(source, taskId, more = true) },
                     statusMessages = statusMessages,
                     statusWarning = statusError?.message,
+                    stopTask = if (source == DashboardTaskSource.CHAOXING) {
+                        { model.stopChaoxingTask(taskId) }
+                    } else null,
+                    stopState = stop,
                 )
             }
             composable(MainTab.SERVICES.route) { ServicesScreen(openPage) }

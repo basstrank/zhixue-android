@@ -124,10 +124,49 @@ class NativePagesNavigationTest {
     }
 
     @Test
+    fun endingAChaoxingTaskRequiresConfirmation() {
+        val source = DashboardTaskSource.CHAOXING
+        val task = DashboardTask(source, "task-1", "学习通测试课程", DashboardTaskStatus.RUNNING, null, "2/4")
+        var requests = 0
+        compose.setContent {
+            ZhixueTheme {
+                DashboardTaskDetailScreen(
+                    source, "task-1", LoadState.Ready(listOf(task)), null, {}, {},
+                    stopTask = { requests++ },
+                )
+            }
+        }
+
+        compose.onNodeWithText("结束任务").performClick()
+        compose.runOnIdle { org.junit.Assert.assertEquals(0, requests) }
+        compose.onNodeWithText("暂不结束").performClick()
+        compose.onNodeWithText("结束任务").performClick()
+        compose.onNodeWithText("确认结束").performClick()
+        compose.runOnIdle { org.junit.Assert.assertEquals(1, requests) }
+    }
+
+    @Test
+    fun taskDetailLabelsUnconfirmedProgressAsLastRecorded() {
+        val source = DashboardTaskSource.CHAOXING
+        val task = DashboardTask(source, "task-1", "学习通测试课程", DashboardTaskStatus.AWAITING_CONFIRMATION, null, "10/129")
+        compose.setContent {
+            ZhixueTheme {
+                DashboardTaskDetailScreen(source, "task-1", LoadState.Ready(listOf(task)), null, {}, {})
+            }
+        }
+
+        compose.onNodeWithText("执行待核实").assertIsDisplayed()
+        compose.onNodeWithText("最近记录的进度 10/129").assertIsDisplayed()
+    }
+
+    @Test
     fun dashboardFiltersTasksAndShowsTheirNativeDetailsAndLogs() {
         val source = DashboardTaskSource.CHAOXING
         val success = DashboardTask(source, "done-1", "已完成的课程", DashboardTaskStatus.COMPLETED, null, "4/4")
-        val failure = DashboardTask(source, "failed-1", "待查看的课程", DashboardTaskStatus.FAILED, null, "2/4")
+        val failure = DashboardTask(
+            source, "failed-1", "待查看的课程", DashboardTaskStatus.FAILED, null, "2/4",
+            statusMessage = "学习通平台会话已失效",
+        )
         compose.setContent {
             ZhixueTheme {
                 val context = LocalContext.current
@@ -156,6 +195,7 @@ class NativePagesNavigationTest {
         compose.onNodeWithText("待查看的课程").performClick()
         compose.onNodeWithText("任务详情").assertIsDisplayed()
         compose.onNodeWithText("进度 2/4").assertIsDisplayed()
+        compose.onNodeWithText("学习通平台会话已失效").assertIsDisplayed()
         compose.onNode(hasScrollToIndexAction()).performScrollToNode(hasText("服务端已记录失败"))
         compose.onNodeWithText("服务端已记录失败").assertIsDisplayed()
     }

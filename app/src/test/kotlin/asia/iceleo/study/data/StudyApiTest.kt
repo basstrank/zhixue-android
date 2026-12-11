@@ -18,6 +18,25 @@ class StudyApiTest {
     private lateinit var api: StudyApi
 
     @Test
+    fun sendsOneStopRequestForTheSelectedChaoxingTask() = runBlocking {
+        respond(204, "")
+        api.stopChaoxingTask("test-session", "task 42")
+        val request = recordedRequest()
+        assertEquals("POST", request.method)
+        assertEquals("/api/v1/course/task/task%2042/stop", request.path)
+        assertEquals("Bearer test-session", request.getHeader("Authorization"))
+        assertEquals(0L, request.bodySize)
+        assertEquals(1, server.requestCount)
+    }
+
+    @Test
+    fun doesNotAcceptARejectedStopRequestAsSuccessful() {
+        respond(200, """{"status":false,"message":"任务仍在运行"}""")
+        assertProblem(ApiProblem.REJECTED) { api.stopChaoxingTask("test-session", "task-42") }
+        assertEquals(1, server.requestCount)
+    }
+
+    @Test
     fun chaoxingSubmitsOnlyTheProofRequiredByTheDetectedSignType() = runBlocking {
         respond(200, """{"status":true}""")
         api.submitChaoxingAttendance(

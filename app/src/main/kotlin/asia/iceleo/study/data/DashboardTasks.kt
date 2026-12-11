@@ -4,6 +4,7 @@ import java.math.BigDecimal
 import java.time.Instant
 import java.time.OffsetDateTime
 import java.time.format.DateTimeParseException
+import kotlin.math.roundToInt
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -21,13 +22,15 @@ internal enum class DashboardTaskSource(
     ICVE("智慧职教课程", "/icve/tasks", StudyPage.ICVE_COURSES, "/icve/logs", "logs", "/icve/status"),
 }
 
-internal enum class DashboardTaskStatus(val label: String) {
+internal enum class DashboardTaskStatus(val label: String, val terminal: Boolean = false) {
     RUNNING("进行中"),
     QUEUED("排队中"),
     PAUSED("已暂停"),
-    FAILED("失败"),
-    COMPLETED("已完成"),
-    CANCELLED("已取消"),
+    STOPPING("正在结束"),
+    FAILED("失败", terminal = true),
+    COMPLETED("已完成", terminal = true),
+    CANCELLED("已取消", terminal = true),
+    AWAITING_CONFIRMATION("执行待核实"),
     UNKNOWN("状态未知"),
 }
 
@@ -40,10 +43,13 @@ internal data class DashboardTask(
     val progress: String?,
     val statusMessage: String? = null,
     val currentItem: String? = null,
+    val videoProgress: DashboardVideoProgress? = null,
 ) {
     val updatedTime: Instant?
         get() = updatedAt?.let(::serverInstant)
 }
+
+internal data class DashboardVideoProgress(val name: String, val elapsedSeconds: Int, val durationSeconds: Int)
 
 internal data class DashboardTaskLog(val timestamp: String?, val level: String?, val message: String)
 
@@ -95,6 +101,7 @@ internal fun readDashboardTasks(payload: Any, source: DashboardTaskSource): List
     val tasks = List(items.length()) { index ->
         val item = items.optJSONObject(index) ?: throw StudyApiException(ApiProblem.INVALID_RESPONSE)
         val progress = item.optJSONObject("progress")
+        val message = item.text("message") ?: progress?.text("message")
         DashboardTask(
             source = source,
             id = item.text("task_id", "taskId", "id"),
@@ -103,20 +110,33 @@ internal fun readDashboardTasks(payload: Any, source: DashboardTaskSource): List
                 "running", "started", "processing", "in_progress" -> DashboardTaskStatus.RUNNING
                 "queued", "pending", "starting" -> DashboardTaskStatus.QUEUED
                 "paused" -> DashboardTaskStatus.PAUSED
+                "stopping", "cancelling", "canceling" -> DashboardTaskStatus.STOPPING
                 "failed", "error" -> DashboardTaskStatus.FAILED
                 "completed", "success", "finished" -> DashboardTaskStatus.COMPLETED
                 "cancelled", "canceled" -> DashboardTaskStatus.CANCELLED
-                else -> DashboardTaskStatus.UNKNOWN
+                "orphaned" -> DashboardTaskStatus.AWAITING_CONFIRMATION
+                else -> if (source == DashboardTaskSource.CHAOXING &&
+                    message?.contains("当前节点没有该任务的执行线程") == true
+                ) DashboardTaskStatus.AWAITING_CONFIRMATION else DashboardTaskStatus.UNKNOWN
             },
             updatedAt = item.text("updated_at", "updatedAt", "started_at", "startedAt", "created_at", "createdAt"),
             progress = taskProgress(item, source),
-            statusMessage = (item.text("message") ?: progress?.text("message"))?.let(::taskDisplayText),
+            statusMessage = message?.let(::taskDisplayText),
             currentItem = (item.text("current_video", "currentTask")
-                ?: progress?.text("current_video", "currentTask", "current_course"))?.let(::taskDisplayText),
+                ?: progress?.text("current_video", "currentTask", "current_chapter", "current_course"))?.let(::taskDisplayText),
+            videoProgress = if (source == DashboardTaskSource.CHAOXING) progress?.readVideoProgress() else null,
         )
     }
     val seen = mutableSetOf<String>()
     return tasks.sortedByDescending(DashboardTask::updatedTime).filter { it.id == null || seen.add(it.id) }
+}
+
+private fun JSONObject.readVideoProgress(): DashboardVideoProgress? {
+    val video = optJSONObject("video_progress") ?: return null
+    val name = video.text("name")?.let(::taskDisplayText) ?: return null
+    val duration = video.text("duration")?.toDoubleOrNull()?.takeIf { it in 1.0..31_536_000.0 } ?: return null
+    val elapsed = video.text("current")?.toDoubleOrNull()?.takeIf { it in 0.0..31_536_000.0 } ?: return null
+    return DashboardVideoProgress(name, elapsed.coerceAtMost(duration).roundToInt(), duration.roundToInt())
 }
 
 private fun taskDisplayText(message: String): String =
@@ -141,6 +161,7 @@ private fun taskProgress(item: JSONObject, source: DashboardTaskSource): String?
     val progress = item.optJSONObject("progress")
     return when (source) {
         DashboardTaskSource.CHAOXING -> progress?.completedOf("completed_chapters", "total_chapters")
+            ?: progress?.completedOf("completed", "total")?.let { "课程 $it" }
         DashboardTaskSource.ICVE -> listOfNotNull(
             progress?.completedOf("completed_courses", "total_courses"),
             progress?.text("completed_cells")?.toIntOrNull()?.takeIf { it >= 0 }?.let { "已完成课件 $it" },

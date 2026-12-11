@@ -237,12 +237,23 @@ internal class StudyApi(
         courseTaskStatus(token, DashboardTaskSource.CHAOXING, id)
 
     suspend fun courseTaskStatus(token: String, source: DashboardTaskSource, id: String): DashboardTask {
-        if (id.isBlank() || id.length > 160 || id == "." || id == "..") throw StudyApiException(ApiProblem.REJECTED)
         val path = source.statusPath ?: throw StudyApiException(ApiProblem.LEARNING_UNAVAILABLE)
-        val response = learningRequest("$path/${encodeParameter(id)}", token) as? JSONObject
+        val response = learningRequest("$path/${taskPathSegment(id)}", token) as? JSONObject
             ?: throw StudyApiException(ApiProblem.INVALID_RESPONSE)
         val task = response.optJSONObject("data") ?: response
         return readDashboardTasks(JSONArray().put(task.put("task_id", id)), source).single()
+    }
+
+    suspend fun stopChaoxingTask(token: String, id: String) {
+        val response = request(
+            "/course/task/${taskPathSegment(id)}/stop", token, learning = true,
+            post = true, fixedLengthBody = true, allowEmptyResponse = true,
+        ) as? JSONObject ?: throw StudyApiException(ApiProblem.INVALID_RESPONSE)
+        if (response.expiredStudySession()) throw StudyApiException(ApiProblem.SESSION_EXPIRED)
+        if (response.requiresPlatformLogin()) throw StudyApiException(ApiProblem.PLATFORM_LOGIN_REQUIRED)
+        if (response.opt("status") == false || response.opt("success") == false) {
+            throw StudyApiException(ApiProblem.REJECTED)
+        }
     }
 
     suspend fun startChaoxingTask(token: String, courseId: String, options: CourseTaskOptions): String {
@@ -301,10 +312,8 @@ internal class StudyApi(
         cursor: Long,
     ): DashboardTaskLogPage {
         val path = source.logPath ?: throw StudyApiException(ApiProblem.LEARNING_UNAVAILABLE)
-        if (taskId.isBlank() || taskId.length > 160 || taskId == "." || taskId == ".." || cursor < 0) {
-            throw StudyApiException(ApiProblem.REJECTED)
-        }
-        return readDashboardTaskLogs(learningRequest("$path/${encodeParameter(taskId)}?cursor=$cursor", token), source, cursor)
+        if (cursor < 0) throw StudyApiException(ApiProblem.REJECTED)
+        return readDashboardTaskLogs(learningRequest("$path/${taskPathSegment(taskId)}?cursor=$cursor", token), source, cursor)
     }
 
     suspend fun verifyLearningSession(token: String, platform: LearningPlatform) {
@@ -479,6 +488,7 @@ internal class StudyApi(
         fixedLengthBody: Boolean = false,
         method: String = if (post) "POST" else "GET",
         nativeOperation: Boolean = false,
+        allowEmptyResponse: Boolean = nativeOperation,
         responseCharLimit: Int = DEFAULT_RESPONSE_CHAR_LIMIT,
         onRequestBodySent: (() -> Unit)? = null,
     ): Any = withContext(Dispatchers.IO) {
@@ -495,8 +505,8 @@ internal class StudyApi(
                 }
 
                 token?.let { connection.setRequestProperty("Authorization", "Bearer $it") }
-                if (body != null) {
-                    val bytes = body.toString().toByteArray(Charsets.UTF_8)
+                if (body != null || (fixedLengthBody && method == "POST")) {
+                    val bytes = body?.toString()?.toByteArray(Charsets.UTF_8) ?: ByteArray(0)
                     if (nativeOperation && bytes.size > 9 * 1024 * 1024) {
                         throw StudyApiException(ApiProblem.REQUEST_TOO_LARGE)
                     }
@@ -531,7 +541,7 @@ internal class StudyApi(
                 connection.inputStream.use {
                     val limitError = if (nativeOperation) ApiProblem.RESPONSE_TOO_LARGE else ApiProblem.INVALID_RESPONSE
                     val text = it.readBoundedText(responseCharLimit, limitError)
-                    if (nativeOperation && text.isBlank()) JSONObject() else JSONTokener(text).nextValue()
+                    if (allowEmptyResponse && text.isBlank()) JSONObject() else JSONTokener(text).nextValue()
                 }
             } finally {
                 connection.disconnect()
@@ -547,6 +557,11 @@ internal class StudyApi(
             throw StudyApiException(if (available == false) ApiProblem.OFFLINE else ApiProblem.NETWORK)
         }
     }
+}
+
+private fun taskPathSegment(id: String): String {
+    if (id.isBlank() || id.length > 160 || id == "." || id == "..") throw StudyApiException(ApiProblem.REJECTED)
+    return encodeParameter(id)
 }
 
 private fun attendanceMessage(message: String?, signed: Boolean): String =

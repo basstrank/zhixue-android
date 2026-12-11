@@ -11,11 +11,17 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedCard
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
@@ -34,8 +40,29 @@ internal fun DashboardTaskDetailScreen(
     refreshLogs: () -> Unit,
     statusMessages: List<DashboardTaskLog> = emptyList(),
     statusWarning: String? = null,
+    stopTask: (() -> Unit)? = null,
+    stopState: LoadState<Unit> = LoadState.Idle,
 ) {
     val task = (tasks as? LoadState.Ready)?.value?.firstOrNull { it.id == taskId }
+    val showStop = stopTask != null && task != null && !task.status.terminal && task.status != DashboardTaskStatus.STOPPING
+    val canStop = showStop && (stopState == LoadState.Idle || stopState is LoadState.Failed)
+    var confirmStop by rememberSaveable(taskId) { mutableStateOf(false) }
+    if (confirmStop && canStop) {
+        AlertDialog(
+            onDismissRequest = { confirmStop = false },
+            title = { Text("结束当前任务？") },
+            text = { Text("结束后任务将停止处理剩余内容。已记录的进度和日志仍可查看。") },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmStop = false
+                    stopTask?.invoke()
+                }) { Text("确认结束") }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmStop = false }) { Text("暂不结束") }
+            },
+        )
+    }
     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
         LazyColumn(
             modifier = Modifier.widthIn(max = 640.dp).fillMaxSize(),
@@ -47,15 +74,48 @@ internal fun DashboardTaskDetailScreen(
                     Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text(task?.title ?: source.title, style = MaterialTheme.typography.titleLarge)
                         if (task != null) {
+                            val recordedProgress = task.status == DashboardTaskStatus.AWAITING_CONFIRMATION ||
+                                (statusWarning != null && !task.status.terminal)
                             Text(source.title, style = MaterialTheme.typography.bodySmall)
                             Text(
                                 task.status.label,
                                 color = if (task.status == DashboardTaskStatus.FAILED) MaterialTheme.colorScheme.error
                                     else MaterialTheme.colorScheme.primary,
                             )
-                            task.progress?.let { Text("进度 $it") }
-                            task.currentItem?.let { Text("当前内容 $it") }
-                            task.updatedAt?.let { RecordTime(it) }
+                            if (showStop) {
+                                OutlinedButton(onClick = { confirmStop = true }, enabled = canStop) {
+                                    Text(if (stopState == LoadState.Loading) "正在发送结束请求…" else "结束任务")
+                                }
+                            }
+                            if (!task.status.terminal) {
+                                when (stopState) {
+                                    is LoadState.Ready -> Text("结束请求已发送，等待服务端确认。")
+                                    is LoadState.Failed -> Text(stopState.message, color = MaterialTheme.colorScheme.error)
+                                    else -> Unit
+                                }
+                            }
+                            if (recordedProgress) {
+                                Text(task.progress?.let { "最近记录的进度 $it" } ?: "服务端暂无可确认的进度。")
+                                task.currentItem?.let { Text("最近记录的章节 $it") }
+                            } else {
+                                task.progress?.let { Text("进度 $it") }
+                                task.currentItem?.let { Text("当前内容 $it") }
+                            }
+                            if (!recordedProgress && task.status in setOf(DashboardTaskStatus.RUNNING, DashboardTaskStatus.PAUSED)) {
+                                task.videoProgress?.let { video ->
+                                    Text("当前视频 ${video.name}")
+                                    Text("视频进度 ${video.elapsedSeconds.playbackTime()} / ${video.durationSeconds.playbackTime()}")
+                                }
+                            }
+                            if (source != DashboardTaskSource.ZHIHUISHU) {
+                                task.statusMessage?.let { message ->
+                                    SelectionContainer { Text(message) }
+                                }
+                            }
+                            task.updatedAt?.let {
+                                if (recordedProgress) Text("服务端上次更新", style = MaterialTheme.typography.bodySmall)
+                                RecordTime(it)
+                            }
                         } else {
                             Text(when (tasks) {
                                 is LoadState.Failed -> tasks.message
@@ -64,7 +124,7 @@ internal fun DashboardTaskDetailScreen(
                             })
                         }
                         SelectionContainer { Text("任务编号 $taskId", style = MaterialTheme.typography.bodySmall) }
-                        if (task != null && statusWarning != null) {
+                        if (statusWarning != null && statusWarning != (tasks as? LoadState.Failed)?.message) {
                             Text(statusWarning, color = MaterialTheme.colorScheme.error)
                         }
                         OutlinedButton(
@@ -104,6 +164,8 @@ internal fun DashboardTaskDetailScreen(
         }
     }
 }
+
+private fun Int.playbackTime(): String = "${this / 60}:${(this % 60).toString().padStart(2, '0')}"
 
 @Composable
 private fun TaskLogEntry(entry: DashboardTaskLog) {

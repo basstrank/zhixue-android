@@ -77,8 +77,11 @@ internal sealed interface SessionState {
         val dashboardTasks: Map<DashboardTaskSource, LoadState<List<DashboardTask>>> = emptyMap(),
         val recharge: RechargeState = RechargeState(),
         val taskLogs: TaskLogs? = null,
+        val courseTaskStop: CourseTaskStop? = null,
     ) : SessionState
 }
+
+internal data class CourseTaskStop(val taskId: String, val result: LoadState<Unit>)
 
 internal data class WalletHistory(
     val ledger: LoadState<List<PointsEntry>> = LoadState.Idle,
@@ -171,6 +174,7 @@ internal class StudyViewModel(
     private var walletOrdersRequest: Job? = null
     private var dashboardRequest: Job? = null
     private var taskLogRequest: Job? = null
+    private var courseStopRequest: Job? = null
     private var tiersRequest: Job? = null
     private var redemptionRequest: Job? = null
     private val catalogRequests = mutableMapOf<LearningPlatform, Job>()
@@ -331,6 +335,23 @@ internal class StudyViewModel(
                     else -> loading
                 }
                 state.copy(taskLogs = logs)
+            }
+        }
+    }
+
+    fun stopChaoxingTask(taskId: String) {
+        val current = mutableState.value as? SessionState.SignedIn ?: return
+        val previous = current.courseTaskStop
+        if (courseStopRequest?.isActive == true ||
+            (previous?.taskId == taskId && previous.result is LoadState.Ready)
+        ) return
+        updateSignedIn { it.copy(courseTaskStop = CourseTaskStop(taskId, LoadState.Loading)) }
+        courseStopRequest = viewModelScope.launch {
+            loadAuthenticated({ api.stopChaoxingTask(current.session.accessToken, taskId) }) { state, result ->
+                val display = if (result is LoadState.Failed &&
+                    result.problem in setOf(ApiProblem.NETWORK, ApiProblem.SERVER, ApiProblem.INVALID_RESPONSE)
+                ) result.copy(message = "暂未确认结束请求是否送达，请查看任务状态。") else result
+                state.copy(courseTaskStop = CourseTaskStop(taskId, display))
             }
         }
     }
@@ -617,6 +638,7 @@ internal class StudyViewModel(
         walletOrdersRequest?.cancel()
         dashboardRequest?.cancel()
         taskLogRequest?.cancel()
+        courseStopRequest?.cancel()
         tiersRequest?.cancel()
         redemptionRequest?.cancel()
         catalogRequests.values.forEach { it.cancel() }
