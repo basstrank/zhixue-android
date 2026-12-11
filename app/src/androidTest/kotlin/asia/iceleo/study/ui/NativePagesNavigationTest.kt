@@ -1,0 +1,164 @@
+package asia.iceleo.study.ui
+
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.runtime.remember
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.hasScrollToIndexAction
+import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.isSelected
+import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performScrollToNode
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import asia.iceleo.study.data.Announcement
+import asia.iceleo.study.data.DashboardTask
+import asia.iceleo.study.data.DashboardTaskLog
+import asia.iceleo.study.data.DashboardTaskSource
+import asia.iceleo.study.data.DashboardTaskStatus
+import asia.iceleo.study.data.EncryptedStudySessionStore
+import asia.iceleo.study.data.LearningPage
+import asia.iceleo.study.data.StudyApi
+import asia.iceleo.study.data.StudyPage
+import asia.iceleo.study.data.StudySession
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+
+@RunWith(AndroidJUnit4::class)
+class NativePagesNavigationTest {
+    @get:Rule val compose = createComposeRule()
+
+    @Test
+    fun registrationAndPasswordRecoveryOpenNativeFormsFromSignIn() {
+        compose.setContent {
+            ZhixueTheme {
+                val context = LocalContext.current
+                val model = remember {
+                    StudyViewModel(EncryptedStudySessionStore(context, "fixture-native-access"), StudyApi(loopbackApi))
+                }
+                StudyApp(StudyAppearance.SYSTEM, {}, model)
+            }
+        }
+
+        compose.waitUntil(5_000) {
+            compose.onAllNodes(hasText("登录知学")).fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onNodeWithText("创建账号").performScrollTo().performClick()
+        compose.onNodeWithText("用户名").assertIsDisplayed()
+        compose.onNodeWithContentDescription("返回").performClick()
+        compose.onNodeWithText("找回密码").performScrollTo().performClick()
+        compose.onNodeWithText("注册邮箱").assertIsDisplayed()
+        compose.onNodeWithContentDescription("返回").performClick()
+        compose.onNodeWithText("隐私与权限").performScrollTo().performClick()
+        compose.onNodeWithText("设备上的数据").performScrollTo().assertIsDisplayed()
+    }
+
+    @Test
+    fun accountServicesTutorialAndAnnouncementOpenNativeContent() {
+        val announcement = Announcement("新版公告 / 第 1 期", "<p>这里是公告正文。</p>", "2026-12-10T12:00:00+08:00")
+        compose.setContent {
+            ZhixueTheme {
+                val context = LocalContext.current
+                val model = remember {
+                    StudyViewModel(EncryptedStudySessionStore(context, "fixture-native-services"), StudyApi(loopbackApi))
+                }
+                SignedInApp(
+                    state = SessionState.SignedIn(
+                        "fixture@example.com", StudySession("fixture-token", null),
+                        balance = LoadState.Ready("25"),
+                        announcements = LoadState.Ready(listOf(announcement)),
+                    ),
+                    model = model,
+                    snackbar = remember { SnackbarHostState() },
+                    appearance = StudyAppearance.SYSTEM,
+                    changeAppearance = {},
+                )
+            }
+        }
+
+        val shortcuts = LearningPage.entries.map { it.page.title } + listOf(
+            "查看钱包", StudyPage.SHOP.title, StudyPage.VAULT.title, StudyPage.INVITE.title,
+        )
+        for (shortcut in shortcuts) {
+            compose.onNode(hasScrollToIndexAction()).performScrollToNode(hasText(shortcut))
+            compose.onNodeWithText(shortcut).assertIsDisplayed()
+        }
+        compose.onNode(hasScrollToIndexAction()).performScrollToNode(hasText("使用教程"))
+        compose.onNodeWithText("使用教程").performClick()
+        compose.onNodeWithText("打开账号设置").assertIsDisplayed()
+        compose.onNodeWithContentDescription("返回").performClick()
+        compose.onNode(hasScrollToIndexAction()).performScrollToNode(hasText("网站公告"))
+        compose.onNodeWithText("网站公告").performClick()
+        compose.onNodeWithText("查看公告原文").performClick()
+        compose.onNodeWithText("这里是公告正文。").assertIsDisplayed()
+        compose.onNodeWithContentDescription("返回").performClick()
+        compose.onNodeWithContentDescription("返回").performClick()
+
+        compose.onNodeWithText("我的").performClick()
+        val destinations = mapOf(
+            StudyPage.SHOP to "我的订单",
+            StudyPage.VAULT to "刷新密码夹",
+            StudyPage.INVITE to "我的专属邀请链接",
+            StudyPage.ACCOUNT to "知学账号",
+            StudyPage.FEEDBACK to "问题描述（必填）",
+            StudyPage.PRIVACY to "设备上的数据",
+        )
+        for ((page, expectedControl) in destinations) {
+            compose.onNodeWithText(page.title).performScrollTo().performClick()
+            if (page == StudyPage.PRIVACY) compose.onNodeWithText(expectedControl).performScrollTo()
+            compose.onNodeWithText(expectedControl).assertIsDisplayed()
+            compose.onNodeWithContentDescription("返回").performClick()
+        }
+
+        compose.onNodeWithText("网站公告").performScrollTo().performClick()
+        compose.onNodeWithText(announcement.title).assertIsDisplayed()
+        compose.onNodeWithContentDescription("返回").performClick()
+
+        compose.onNodeWithText("我的商城订单").performScrollTo().performClick()
+        compose.onNodeWithText("商城状态").assertDoesNotExist()
+        compose.onNode(hasText("我的订单") and isSelected()).assertIsDisplayed()
+    }
+
+    @Test
+    fun dashboardFiltersTasksAndShowsTheirNativeDetailsAndLogs() {
+        val source = DashboardTaskSource.CHAOXING
+        val success = DashboardTask(source, "done-1", "已完成的课程", DashboardTaskStatus.COMPLETED, null, "4/4")
+        val failure = DashboardTask(source, "failed-1", "待查看的课程", DashboardTaskStatus.FAILED, null, "2/4")
+        compose.setContent {
+            ZhixueTheme {
+                val context = LocalContext.current
+                val model = remember {
+                    StudyViewModel(EncryptedStudySessionStore(context, "fixture-task-details"), StudyApi(loopbackApi))
+                }
+                SignedInApp(
+                    state = SessionState.SignedIn(
+                        "fixture@example.com", StudySession("fixture-token", null),
+                        balance = LoadState.Ready("25"),
+                        dashboardTasks = mapOf(source to LoadState.Ready(listOf(success, failure))),
+                        taskLogs = TaskLogs(source, "failed-1", listOf(DashboardTaskLog(null, "error", "服务端已记录失败"))),
+                    ),
+                    model = model,
+                    snackbar = remember { SnackbarHostState() },
+                    appearance = StudyAppearance.SYSTEM,
+                    changeAppearance = {},
+                )
+            }
+        }
+
+        compose.onNode(hasScrollToIndexAction()).performScrollToNode(hasText("失败 1"))
+        compose.onNodeWithText("失败 1").performClick()
+        compose.onNodeWithText("已完成的课程").assertDoesNotExist()
+        compose.onNode(hasScrollToIndexAction()).performScrollToNode(hasText("待查看的课程"))
+        compose.onNodeWithText("待查看的课程").performClick()
+        compose.onNodeWithText("任务详情").assertIsDisplayed()
+        compose.onNodeWithText("进度 2/4").assertIsDisplayed()
+        compose.onNode(hasScrollToIndexAction()).performScrollToNode(hasText("服务端已记录失败"))
+        compose.onNodeWithText("服务端已记录失败").assertIsDisplayed()
+    }
+
+    private val loopbackApi = "https://127.0.0.1:1/api/v1"
+}

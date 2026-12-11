@@ -2,6 +2,9 @@
 /.gradle/
 /.kotlin/
 /local.properties
+*.jks
+*.keystore
+*.p12
 /.idea/
 *.iml
 **/build/

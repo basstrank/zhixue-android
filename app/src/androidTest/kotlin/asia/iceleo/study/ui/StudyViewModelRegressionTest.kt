@@ -1,0 +1,151 @@
+package asia.iceleo.study.ui
+
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.ViewModelStore
+import androidx.lifecycle.ViewModelStoreOwner
+import androidx.lifecycle.viewmodel.initializer
+import androidx.lifecycle.viewmodel.viewModelFactory
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
+import asia.iceleo.study.data.*
+import java.io.ByteArrayOutputStream
+import java.io.IOException
+import java.net.HttpURLConnection
+import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.flow.filterIsInstance
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import org.junit.After
+import org.junit.Assert.*
+import org.junit.Test
+import org.junit.runner.RunWith
+
+@RunWith(AndroidJUnit4::class)
+class StudyViewModelRegressionTest {
+    private val owner = object : ViewModelStoreOwner { override val viewModelStore = ViewModelStore() }
+    private val platform = LearningPlatform.CHAOXING
+    private val course = CourseEntry("旧课程", "81_104_207")
+    private val session = StudySession("fixture-session", null)
+    private val cache = object : OfflineCourseCache {
+        var cached: CachedCourseList? = CachedCourseList(listOf(course), 1)
+        val clearStarted = CompletableDeferred<Unit>()
+        var allowClear: CompletableDeferred<Unit>? = null
+        override suspend fun load(session: StudySession, platform: LearningPlatform) = cached
+        override suspend fun save(session: StudySession, platform: LearningPlatform, entries: List<CourseEntry>): Boolean {
+            cached = CachedCourseList(entries, 2)
+            return true
+        }
+        override suspend fun clear(platform: LearningPlatform?): Boolean {
+            clearStarted.complete(Unit)
+            allowClear?.await()
+            cached = null
+            return true
+        }
+    }
+    private lateinit var model: StudyViewModel
+
+    private fun start(respond: (String) -> Pair<Int, String>) {
+        val store = object : StudySessionStore {
+            override suspend fun load() = SavedStudySession("fixture@example.com", session)
+            override suspend fun save(value: SavedStudySession) = true
+            override suspend fun clear() = true
+        }
+        val api = StudyApi(networkAvailable = { false }, openConnection = { url ->
+            val (status, body) = if (url.path.endsWith("/points/balance")) 200 to """{"balance":"70"}"""
+                else respond(url.path.removePrefix("/api/v1"))
+            object : HttpURLConnection(url) {
+                override fun getResponseCode() = status
+                override fun getInputStream() = body.byteInputStream()
+                override fun getErrorStream() = body.byteInputStream()
+                override fun getOutputStream() = ByteArrayOutputStream()
+                override fun connect() = Unit
+                override fun disconnect() = Unit
+                override fun usingProxy() = false
+            }
+        })
+        main {
+            val factory = viewModelFactory { initializer { StudyViewModel(store, api, cache) } }
+            model = ViewModelProvider(owner, factory)[StudyViewModel::class.java]
+        }
+    }
+
+    private fun main(action: () -> Unit) = InstrumentationRegistry.getInstrumentation().runOnMainSync(action)
+
+    private suspend fun awaitState(predicate: (SessionState.SignedIn) -> Boolean) =
+        withTimeout(5_000) { model.state.filterIsInstance<SessionState.SignedIn>().first(predicate) }
+
+    @After fun finish() {
+        cache.allowClear?.complete(Unit)
+        main { owner.viewModelStore.clear() }
+    }
+
+    @Test fun detailDenialInvalidatesTheOfflineCatalog() = runBlocking {
+        start { path ->
+            when (path) {
+                "/chaoxing/courses" -> throw IOException("offline")
+                "/course/chapters/81_104_207" -> 401 to """{"detail":"请先登录学习通"}"""
+                else -> error(path)
+            }
+        }
+        main { model.loadCourses(platform) }
+        awaitState { it.learning.catalog(platform) is LoadState.Ready }
+        main { model.loadCourseDetail(LearningPage.CHAOXING_COURSES, requireNotNull(course.detailKey)) }
+        awaitState { (it.learning.catalog(platform) as? LoadState.Failed)?.problem == ApiProblem.PLATFORM_LOGIN_REQUIRED }
+        main { model.loadCourses(platform, force = true) }
+        val offline = awaitState { (it.learning.catalog(platform) as? LoadState.Failed)?.problem == ApiProblem.OFFLINE }
+        assertFalse(platform in offline.learning.cachedCatalogs)
+        assertNull(cache.cached)
+    }
+
+    @Test fun leavingAnAcceptedLoginCannotRestoreThePreviousPlatformCatalog() = runBlocking {
+        val allowClear = CompletableDeferred<Unit>()
+        cache.allowClear = allowClear
+        start { path ->
+            when (path) {
+                "/chaoxing/courses" -> throw IOException("offline")
+                "/chaoxing/login" -> 200 to """{"success":true,"logged_in":true}"""
+                else -> error(path)
+            }
+        }
+        main { model.loadCourses(platform) }
+        awaitState { it.learning.catalog(platform) is LoadState.Ready }
+        main { model.signInPlatform(platform, "fixture", "fixture") }
+        withTimeout(5_000) { cache.clearStarted.await() }
+        main { model.resetPlatformLogin() }
+        val reset = awaitState { it.learning.login == null }
+        assertEquals(LoadState.Idle, reset.learning.catalog(platform))
+        allowClear.complete(Unit)
+        main { model.loadCourses(platform) }
+        awaitState { (it.learning.catalog(platform) as? LoadState.Failed)?.problem == ApiProblem.OFFLINE }
+        assertNull(cache.cached)
+    }
+
+    @Test fun redemptionReconcilesLedgerWithoutRepeatingTheWriteOrReloadingOrders() = runBlocking {
+        val writes = AtomicInteger()
+        val orderReads = AtomicInteger()
+        start { path ->
+            when (path) {
+                "/points/ledger" -> 200 to if (writes.get() == 0) """{"items":[]}""" else
+                    """{"items":[{"kind":"recharge","amount":"45.5"}]}"""
+                "/points/orders" -> {
+                    orderReads.incrementAndGet()
+                    200 to """{"items":[]}"""
+                }
+                "/points/redeem" -> {
+                    writes.incrementAndGet()
+                    503 to "{}"
+                }
+                else -> error(path)
+            }
+        }
+        main { model.refreshWallet() }
+        awaitState { it.wallet.ledger is LoadState.Ready && it.wallet.orders is LoadState.Ready }
+        main { model.redeemPoints("fixture") }
+        val reconciled = awaitState { (it.wallet.ledger as? LoadState.Ready)?.value?.isNotEmpty() == true }
+        assertEquals(ApiProblem.REDEMPTION_UNCONFIRMED, (reconciled.recharge.redemption as LoadState.Failed).problem)
+        assertEquals(1, writes.get())
+        assertEquals(1, orderReads.get())
+    }
+}

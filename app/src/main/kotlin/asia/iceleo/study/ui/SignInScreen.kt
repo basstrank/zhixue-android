@@ -1,6 +1,5 @@
 package asia.iceleo.study.ui
 
-import android.util.Patterns
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -40,13 +39,13 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import asia.iceleo.study.R
 import asia.iceleo.study.data.StudyPage
+import asia.iceleo.study.data.accountEmailError
 
 @Composable
 internal fun SignInScreen(
     state: SessionState.SignedOut,
     signIn: (String, String) -> Unit,
     openPage: (StudyPage) -> Unit,
-    openQqLogin: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     var email by rememberSaveable { mutableStateOf(state.email) }
@@ -54,13 +53,11 @@ internal fun SignInScreen(
     var showPassword by remember { mutableStateOf(false) }
     var submitted by remember { mutableStateOf(false) }
     val focus = LocalFocusManager.current
-    val emailError = submitted && !Patterns.EMAIL_ADDRESS.matcher(email.trim()).matches()
+    val emailError = if (submitted) accountEmailError(email) else null
     val passwordError = submitted && password.isEmpty()
     val submit: () -> Unit = {
         submitted = true
-        if (!state.busy && Patterns.EMAIL_ADDRESS.matcher(email.trim()).matches() &&
-            password.isNotEmpty()
-        ) {
+        if (!state.busy && accountEmailError(email) == null && password.isNotEmpty()) {
             focus.clearFocus()
             signIn(email.trim(), password)
         }
@@ -94,8 +91,8 @@ internal fun SignInScreen(
                 label = { Text("邮箱") },
                 singleLine = true,
                 enabled = !state.busy,
-                isError = emailError,
-                supportingText = if (emailError) ({ Text("请输入有效的邮箱地址。") }) else null,
+                isError = emailError != null,
+                supportingText = if (emailError != null) ({ Text(emailError) }) else null,
                 keyboardOptions = KeyboardOptions(
                     keyboardType = KeyboardType.Email,
                     imeAction = ImeAction.Next,
@@ -141,12 +138,10 @@ internal fun SignInScreen(
                 }
             }
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                TextButton(onClick = { openPage(StudyPage.REGISTER) }) { Text("创建账号") }
-                TextButton(onClick = { openPage(StudyPage.RECOVER_PASSWORD) }) { Text("找回密码") }
+                TextButton(onClick = { openPage(StudyPage.REGISTER) }, enabled = !state.busy) { Text("创建账号") }
+                TextButton(onClick = { openPage(StudyPage.RECOVER_PASSWORD) }, enabled = !state.busy) { Text("找回密码") }
             }
-            TextButton(onClick = openQqLogin) {
-                Text("在浏览器使用 QQ 登录")
-            }
+            TextButton(onClick = { openPage(StudyPage.PRIVACY) }, enabled = !state.busy) { Text("隐私与权限") }
         }
     }
 }

@@ -1,9 +1,38 @@
+import java.util.Properties
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
     id("org.jetbrains.kotlin.plugin.compose")
+}
+
+val releaseProperties = Properties().apply {
+    providers.fileContents(rootProject.layout.projectDirectory.file("local.properties"))
+        .asText.orNull?.let { load(it.reader()) }
+}
+val releaseSigningKeys = mapOf(
+    "ZHIXUE_RELEASE_STORE_FILE" to "zhixue.release.storeFile",
+    "ZHIXUE_RELEASE_STORE_PASSWORD" to "zhixue.release.storePassword",
+    "ZHIXUE_RELEASE_KEY_ALIAS" to "zhixue.release.keyAlias",
+    "ZHIXUE_RELEASE_KEY_PASSWORD" to "zhixue.release.keyPassword",
+)
+val releaseSigningValues = releaseSigningKeys.mapValues { (environment, property) ->
+    providers.environmentVariable(environment).orNull?.takeUnless(String::isBlank)
+        ?: releaseProperties.getProperty(property)?.takeUnless(String::isBlank)
+}
+val missingReleaseSigningKeys = releaseSigningValues.filterValues { it == null }.keys
+
+if (missingReleaseSigningKeys.isNotEmpty() && missingReleaseSigningKeys.size < releaseSigningKeys.size) {
+    val missingInputs = missingReleaseSigningKeys.joinToString { "$it (${releaseSigningKeys.getValue(it)})" }
+    val validateReleaseSigning = tasks.register("validateZhixueReleaseSigning") {
+        doLast { throw GradleException("Missing Zhixue release signing inputs: $missingInputs") }
+    }
+    tasks.configureEach {
+        if (name == "packageRelease" || name == "packageReleaseBundle") {
+            dependsOn(validateReleaseSigning)
+        }
+    }
 }
 
 android {
@@ -14,12 +43,33 @@ android {
         applicationId = "asia.iceleo.study"
         minSdk = 26
         targetSdk = 35
-        versionCode = 6
-        versionName = "0.1.5"
+        versionCode = 14
+        versionName = "0.1.13"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
+    signingConfigs {
+        if (missingReleaseSigningKeys.isEmpty()) {
+            create("release") {
+                storeFile = rootProject.file(requireNotNull(releaseSigningValues.getValue("ZHIXUE_RELEASE_STORE_FILE")))
+                storePassword = releaseSigningValues.getValue("ZHIXUE_RELEASE_STORE_PASSWORD")
+                keyAlias = releaseSigningValues.getValue("ZHIXUE_RELEASE_KEY_ALIAS")
+                keyPassword = releaseSigningValues.getValue("ZHIXUE_RELEASE_KEY_PASSWORD")
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            signingConfig = signingConfigs.findByName("release")
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"))
+        }
+    }
+
     buildFeatures {
+        buildConfig = true
         compose = true
     }
 
@@ -44,7 +94,6 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.8.7")
     implementation("androidx.lifecycle:lifecycle-viewmodel-ktx:2.8.7")
     implementation("androidx.navigation:navigation-compose:2.8.9")
-    implementation("androidx.webkit:webkit:1.12.1")
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20250107")
     testImplementation("com.squareup.okhttp3:mockwebserver:4.12.0")

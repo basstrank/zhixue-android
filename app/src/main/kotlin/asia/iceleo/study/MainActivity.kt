@@ -12,9 +12,15 @@ import androidx.core.view.WindowCompat
 import asia.iceleo.study.ui.LocalStudyDarkTheme
 import asia.iceleo.study.ui.StudyApp
 import asia.iceleo.study.ui.StudyAppearance
+import asia.iceleo.study.ui.VaultPasswordClipboard
 import asia.iceleo.study.ui.ZhixueTheme
 
 class MainActivity : ComponentActivity() {
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) VaultPasswordClipboard.clearExpired(this)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()

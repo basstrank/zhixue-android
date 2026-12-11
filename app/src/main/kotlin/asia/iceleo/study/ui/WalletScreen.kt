@@ -11,6 +11,9 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -18,21 +21,33 @@ import androidx.compose.material3.OutlinedCard
 import androidx.compose.material3.Tab
 import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
+import asia.iceleo.study.data.ApiProblem
 import asia.iceleo.study.data.PointsEntry
 import asia.iceleo.study.data.RechargeOrder
-import java.time.OffsetDateTime
+import asia.iceleo.study.data.StudyApiException
+import asia.iceleo.study.data.serverInstant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
-import java.time.format.DateTimeParseException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 
 @Composable
 internal fun WalletScreen(
@@ -40,8 +55,14 @@ internal fun WalletScreen(
     history: WalletHistory,
     refresh: () -> Unit,
     openRecharge: () -> Unit,
+    lookupOrder: (suspend (String) -> RechargeOrder?)? = null,
+    onSessionExpired: () -> Unit = {},
+    retryLedger: () -> Unit = refresh,
+    retryOrders: () -> Unit = refresh,
 ) {
     var showOrders by rememberSaveable { mutableStateOf(false) }
+    var selectedOrder by remember { mutableStateOf<RechargeOrder?>(null) }
+    var refreshedOrders by remember(history.orders) { mutableStateOf(emptyMap<String, RechargeOrder>()) }
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(start = 20.dp, top = 10.dp, end = 20.dp, bottom = 24.dp),
@@ -55,10 +76,23 @@ internal fun WalletScreen(
             }
         }
         if (showOrders) {
-            historyItems(history.orders, "还没有充值记录", refresh) { RechargeRow(it) }
+            historyItems(history.orders, "还没有充值记录", retryOrders) { order ->
+                val shown = refreshedOrders[order.number] ?: order
+                RechargeRow(shown) { selectedOrder = shown }
+            }
         } else {
-            historyItems(history.ledger, "还没有账变记录", refresh) { PointsRow(it) }
+            historyItems(history.ledger, "还没有账变记录", retryLedger) { PointsRow(it) }
         }
+    }
+    selectedOrder?.let { order ->
+        RechargeOrderDialog(
+            initialOrder = order,
+            lookupOrder = lookupOrder,
+            onOrderUpdated = { updated -> refreshedOrders = refreshedOrders + (updated.number to updated) },
+            onPaid = refresh,
+            onSessionExpired = onSessionExpired,
+            onDismiss = { selectedOrder = null },
+        )
     }
 }
 
@@ -129,14 +163,14 @@ private fun PointsRow(entry: PointsEntry) {
 }
 
 @Composable
-private fun RechargeRow(order: RechargeOrder) {
-    OutlinedCard(Modifier.fillMaxWidth()) {
+private fun RechargeRow(order: RechargeOrder, open: () -> Unit) {
+    OutlinedCard(onClick = open, modifier = Modifier.fillMaxWidth()) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Row(
                 Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                Text(rechargeStatus(order.status), Modifier.weight(1f), fontWeight = FontWeight.SemiBold)
+                Text(order.rechargeStatus.label, Modifier.weight(1f), fontWeight = FontWeight.SemiBold)
                 Text(order.amountYuan.toPlainString() + " 元", fontWeight = FontWeight.SemiBold)
             }
             if (order.number.isNotBlank()) {
@@ -150,16 +184,118 @@ private fun RechargeRow(order: RechargeOrder) {
     }
 }
 
+private const val RECHARGE_STATUS_INTERVAL_MS = 3_000L
+private const val RECHARGE_STATUS_CHECK_LIMIT = 10
+
 @Composable
-internal fun RecordTime(raw: String) {
-    if (raw.isBlank()) return
-    val shown = try {
-        OffsetDateTime.parse(raw).atZoneSameInstant(ZoneId.systemDefault()).format(RecordTimeFormat)
-    } catch (_: DateTimeParseException) {
-        raw
+private fun RechargeOrderDialog(
+    initialOrder: RechargeOrder,
+    lookupOrder: (suspend (String) -> RechargeOrder?)?,
+    onOrderUpdated: (RechargeOrder) -> Unit,
+    onPaid: () -> Unit,
+    onSessionExpired: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val lookupLatest by rememberUpdatedState(lookupOrder)
+    val updateHistory by rememberUpdatedState(onOrderUpdated)
+    val refreshWallet by rememberUpdatedState(onPaid)
+    val expireSession by rememberUpdatedState(onSessionExpired)
+    val closeDialog by rememberUpdatedState(onDismiss)
+    var order by remember(initialOrder.number) { mutableStateOf(initialOrder) }
+    var checkRound by remember(initialOrder.number) { mutableIntStateOf(0) }
+    var attempts by remember(checkRound) { mutableIntStateOf(0) }
+    var inFlight by remember(checkRound) { mutableStateOf(false) }
+    var problem by remember(checkRound) { mutableStateOf<String?>(null) }
+    val canLookup = lookupOrder != null && initialOrder.number.isNotBlank()
+    val manual = checkRound > 0
+
+    fun canCheckAgain() = problem == null && attempts < RECHARGE_STATUS_CHECK_LIMIT &&
+        (order.rechargeStatus == RechargeStatus.PENDING || manual && attempts == 0)
+
+    LaunchedEffect(lifecycle, initialOrder.number, canLookup, checkRound) {
+        if (!canLookup) return@LaunchedEffect
+        lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            while (canCheckAgain()) {
+                if (!manual || attempts > 0) delay(RECHARGE_STATUS_INTERVAL_MS)
+                val lookup = lookupLatest ?: break
+                inFlight = true
+                attempts++
+                try {
+                    val latest = lookup(initialOrder.number)
+                    currentCoroutineContext().ensureActive()
+                    if (latest != null && latest.number == initialOrder.number) {
+                        val justPaid = latest.rechargeStatus == RechargeStatus.PAID &&
+                            order.rechargeStatus != RechargeStatus.PAID
+                        order = latest
+                        updateHistory(latest)
+                        if (justPaid) refreshWallet()
+                    } else {
+                        problem = "最新充值记录中未找到此订单。"
+                    }
+                } catch (error: StudyApiException) {
+                    currentCoroutineContext().ensureActive()
+                    if (error.problem == ApiProblem.SESSION_EXPIRED) {
+                        closeDialog()
+                        expireSession()
+                        break
+                    }
+                    problem = error.problem.message
+                } finally {
+                    inFlight = false
+                }
+            }
+        }
     }
+
+    val checking = canLookup && (inFlight || canCheckAgain())
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("充值订单详情") },
+        text = {
+            Column(
+                Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(if (order.number.isBlank()) "订单号未提供" else "订单号 ${order.number}")
+                val status = if (problem == null) "订单状态" else "上次状态"
+                Text("$status ${order.rechargeStatus.label}")
+                Text("金额 ${order.amountYuan.toPlainString()} 元")
+                order.totalPoints?.let { Text("${it.toPlainString()} R 点") }
+                if (order.createdAt.isBlank()) Text("创建时间未提供") else RecordTime(order.createdAt, "创建时间")
+                val detail = when {
+                    problem != null -> problem
+                    checking -> "正在查询订单状态"
+                    canLookup && order.rechargeStatus == RechargeStatus.PENDING -> "仍未收到到账确认。"
+                    else -> null
+                }
+                detail?.let {
+                    Text(
+                        text = it,
+                        color = if (problem == null) MaterialTheme.colorScheme.onSurfaceVariant
+                            else MaterialTheme.colorScheme.error,
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = onDismiss) { Text("关闭") } },
+        dismissButton = {
+            if (canLookup && !checking && !order.rechargeStatus.terminal) {
+                TextButton(onClick = { checkRound++ }) {
+                    Text(if (problem != null || order.rechargeStatus == RechargeStatus.PENDING) "重试" else "刷新状态")
+                }
+            }
+        },
+    )
+}
+
+@Composable
+internal fun RecordTime(raw: String, label: String? = null) {
+    if (raw.isBlank()) return
+    val shown = serverInstant(raw)?.atZone(ZoneId.systemDefault())?.format(RecordTimeFormat) ?: raw
     Text(
-        shown,
+        if (label == null) shown else "$label $shown",
         style = MaterialTheme.typography.bodySmall,
         color = MaterialTheme.colorScheme.onSurfaceVariant,
     )
@@ -177,10 +313,14 @@ private fun pointsKind(kind: String): String = when (kind.lowercase()) {
     else -> "账变"
 }
 
-private fun rechargeStatus(status: String): String = when (status.lowercase()) {
-    "pending" -> "待支付"
-    "paid" -> "已到账"
-    "cancelled" -> "已取消"
-    "expired" -> "已过期"
-    else -> "状态待更新"
+private enum class RechargeStatus(val label: String, val terminal: Boolean = false) {
+    PENDING("待支付"),
+    PAID("已到账", terminal = true),
+    CANCELLED("已取消", terminal = true),
+    EXPIRED("已过期", terminal = true),
+    UNKNOWN("状态待更新"),
 }
+
+private val RechargeOrder.rechargeStatus: RechargeStatus
+    get() = RechargeStatus.entries.firstOrNull { it.name.equals(status.trim(), ignoreCase = true) }
+        ?: RechargeStatus.UNKNOWN

@@ -17,6 +17,191 @@ class StudyApiTest {
     private lateinit var server: MockWebServer
     private lateinit var api: StudyApi
 
+    @Test
+    fun chaoxingSubmitsOnlyTheProofRequiredByTheDetectedSignType() = runBlocking {
+        respond(200, """{"status":true}""")
+        api.submitChaoxingAttendance(
+            "test-session", AttendanceTarget.Chaoxing("class-course", null, ChaoxingSignType.CODE),
+            "student", "fixture-password", AttendanceProof.Challenge("0038"),
+        )
+        val body = JSONObject(recordedRequest().body.readUtf8())
+        assertEquals("code", body.getString("sign_type"))
+        assertEquals("0038", body.getString("sign_code"))
+        assertEquals(false, body.has("latitude"))
+    }
+
+    @Test
+    fun chaoxingLocationCannotSubmitWithoutLocationEvidence() {
+        assertProblem(ApiProblem.REJECTED) {
+            api.submitChaoxingAttendance(
+                "test-session", AttendanceTarget.Chaoxing("class-course", null, ChaoxingSignType.LOCATION),
+                "student", "fixture-password",
+            )
+        }
+        assertEquals(0, server.requestCount)
+    }
+
+    @Test
+    fun chaoxingGroupSignUsesOnlyTheDetectedChatAndActivity() = runBlocking {
+        respond(200, """{"data":{"tasks":[{"chatId":"25","activeId":"89","type":"normal"}]}}""")
+        val activity = api.chaoxingChatAttendance("test-session").single()
+        assertLearningGet("/api/v1/chaoxing/chat-activities")
+        respond(200, """{"status":true,"message":"签到成功"}""")
+        val result = api.submitChaoxingAttendance("test-session", activity.target as AttendanceTarget.Chaoxing, "student", "fixture-password")
+        val request = recordedRequest()
+        val body = JSONObject(request.body.readUtf8())
+        assertEquals(true, result.signed)
+        assertEquals("/api/v1/chaoxing/chat-sign", request.path)
+        assertEquals("25", body.getString("chat_id"))
+        assertEquals("89", body.getString("active_id"))
+        assertEquals(false, body.has("course_id"))
+    }
+
+    @Test
+    fun chaoxingListsPendingActivitiesAndSubmitsOnlyTheSelectedOrdinaryClass() = runBlocking {
+        respond(200, """{"data":[{"courseName":"高等数学","subjectType":"class","classId":"18","courseSelector":"12_18","type":"normal","status":"active"},{"courseName":"实验课","courseId":"29","type":"location","status":"active"},{"source":"background","courseId":"33","type":"normal"}]}""")
+        val activities = api.chaoxingPendingAttendance("test-session")
+        assertEquals(2, activities.size)
+        assertEquals(ChaoxingSignType.LOCATION, (activities[1].target as AttendanceTarget.Chaoxing).type)
+        assertLearningGet("/api/v1/chaoxing/tasks")
+
+        respond(200, """{"status":true,"message":"签到成功"}""")
+        val result = api.submitChaoxingAttendance("session", activities[0].target as AttendanceTarget.Chaoxing, "student", "fixture-password")
+        val request = recordedRequest()
+        val body = JSONObject(request.body.readUtf8())
+        assertEquals(true, result.signed)
+        assertEquals("POST", request.method)
+        assertEquals("/api/v1/chaoxing/class-sign", request.path)
+        assertEquals("18", body.getString("class_id"))
+        assertEquals("12_18", body.getString("course_id"))
+        assertEquals("normal", body.getString("sign_type"))
+    }
+
+    @Test
+    fun icveSubmitsCourseAndSignIdsAndDisplayServerRejection() = runBlocking {
+        val course = IcveCourse("12", "info-42", "class-14", "SPOC")
+        respond(200, """{"result":{"code":403,"msg":"活动已结束"}}""")
+        val result = api.submitIcveAttendance("session", course, AttendanceTarget.Icve("sign-11"))
+        val request = recordedRequest()
+        val body = JSONObject(request.body.readUtf8())
+        assertEquals(false, result.signed)
+        assertEquals("活动已结束", result.message)
+        assertEquals("/api/v1/icve/sign", request.path)
+        assertEquals("12", body.getString("course_id"))
+        assertEquals("info-42", body.getString("course_info_id"))
+        assertEquals("class-14", body.getString("class_id"))
+        assertEquals("sign-11", body.getString("sign_id"))
+    }
+
+    @Test
+    fun zhihuishuTaskUsesCourseEndpointAndReadsWrappedExecutionDetails() = runBlocking {
+        respond(200, """{"data":{"task_id":"tree-task"}}""")
+        assertEquals("tree-task", api.startZhihuishuTask("session", "tree-course", CourseTaskOptions(1.5, false)))
+        val start = recordedRequest()
+        val body = JSONObject(start.body.readUtf8())
+        assertEquals("/api/v1/course/zhihuishu/tasks/course", start.path)
+        assertEquals("tree-course", body.getString("course_id"))
+        assertEquals(1.5, body.getDouble("speed"), 0.0)
+        assertEquals(false, body.getBoolean("auto_answer"))
+
+        respond(200, """{"data":{"status":"running","progress":{"percentage":25,"message":"正在处理视频","current_video":"第一节"}}}""")
+        val task = api.courseTaskStatus("session", DashboardTaskSource.ZHIHUISHU, "tree-task")
+        assertEquals("25%", task.progress)
+        assertEquals("正在处理视频", task.statusMessage)
+        assertEquals("第一节", task.currentItem)
+        assertEquals("/api/v1/course/zhihuishu/tasks/tree-task", recordedRequest().path)
+    }
+
+    @Test
+    fun icveTaskUsesRawCourseIdAndForwardsCompletionEmailChoice() = runBlocking {
+        respond(200, """{"task_id":"icve-task"}""")
+        assertEquals("icve-task", api.startIcveTask("session", "course-2", emailNotify = false))
+        val start = recordedRequest()
+        val body = JSONObject(start.body.readUtf8())
+        assertEquals("/api/v1/icve/start", start.path)
+        assertEquals("course-2", body.getJSONArray("course_ids").getString(0))
+        assertEquals("progress", body.getString("speed_type"))
+        assertEquals(false, body.getBoolean("email_notify"))
+
+        respond(200, """{"status":"running","progress":{"completed_cells":3}}""")
+        val task = api.courseTaskStatus("session", DashboardTaskSource.ICVE, "icve-task")
+        assertEquals("已完成课件 3", task.progress)
+        assertEquals("/api/v1/icve/status/icve-task", recordedRequest().path)
+    }
+
+    @Test
+    fun startsTheSelectedChaoxingCourseUsingTheExistingPlatformSession() = runBlocking {
+        respond(200, """{"task_id":"task-42","status":"pending"}""")
+
+        assertEquals("task-42", api.startChaoxingTask("test-session", "12_34_56", CourseTaskOptions(1.5, true)))
+        val request = recordedRequest()
+        val body = JSONObject(request.body.readUtf8())
+        assertEquals("/api/v1/course/start", request.path)
+        assertEquals("POST", request.method)
+        assertEquals("Bearer test-session", request.getHeader("Authorization"))
+        assertEquals("12_34_56", body.getJSONArray("course_ids").getString(0))
+        assertEquals(1.5, body.getDouble("speed"), 0.0)
+        assertEquals(true, body.getBoolean("email_notify"))
+        assertEquals("", body.getString("password"))
+    }
+
+    @Test
+    fun requiresATaskIdAndDoesNotRetryAnUnconfirmedCreation() {
+        respond(200, """{"status":"pending"}""")
+        assertProblem(ApiProblem.INVALID_RESPONSE) {
+            api.startChaoxingTask("test-session", "12_34", CourseTaskOptions())
+        }
+        assertEquals(1, server.requestCount)
+    }
+
+    @Test
+    fun readsSpecificChaoxingTaskStatusAndProgress() = runBlocking {
+        respond(200, """{"status":"running","progress":{"completed_chapters":2,"total_chapters":5}}""")
+        val task = api.chaoxingTaskStatus("test-session", "task-42")
+        assertEquals("task-42", task.id)
+        assertEquals(DashboardTaskStatus.RUNNING, task.status)
+        assertEquals("2/5", task.progress)
+        assertEquals("/api/v1/course/status/task-42", recordedRequest().path)
+    }
+
+    @Test
+    fun nativeAccountMutationPreservesMethodAndAcceptsAnEmptySuccess() = runBlocking {
+        respond(204, "")
+        val payload = api.nativeRequest(
+            "/account/settings",
+            method = "PUT",
+            token = "test-session",
+            body = JSONObject().put("enabled", true),
+        ) as JSONObject
+
+        assertEquals(0, payload.length())
+        val request = recordedRequest()
+        assertEquals("PUT", request.method)
+        assertEquals("/api/v1/account/settings", request.path)
+        assertEquals("Bearer test-session", request.getHeader("Authorization"))
+        assertEquals(true, JSONObject(request.body.readUtf8()).getBoolean("enabled"))
+    }
+
+    @Test
+    fun nativeFormRejectionIsSeparateFromPasswordSignIn() {
+        respond(422, """{"detail":"invalid form"}""")
+        assertProblem(ApiProblem.REJECTED) {
+            api.nativeRequest("/auth/register", method = "POST", body = JSONObject().put("email", "fixture"))
+        }
+    }
+
+    @Test
+    fun nativeFormsDoNotFollowRedirectsOrAcceptExplicitFailureAsSuccess() {
+        server.enqueue(MockResponse().setResponseCode(302).setHeader("Location", "/redirected"))
+        respond(200, """{"status":false}""")
+        repeat(2) {
+            assertProblem(ApiProblem.REJECTED) {
+                api.nativeRequest("/auth/register", method = "POST", body = JSONObject())
+            }
+        }
+        assertEquals(2, server.requestCount)
+    }
+
     @Before
     fun startServer() {
         server = MockWebServer()
@@ -60,6 +245,202 @@ class StudyApiTest {
         assertProblem(ApiProblem.INVALID_RESPONSE) {
             api.signIn("dev@example.com", "dummy-password")
         }
+    }
+
+    @Test
+    fun signsIntoChaoxingThroughTheExistingStudySession() = runBlocking {
+        respond(200, """{"success":true,"logged_in":true}""")
+
+        api.signInPlatform("test-session", LearningPlatform.CHAOXING, "13800000000", "fixture-password")
+
+        val request = recordedRequest()
+        val body = JSONObject(request.body.readUtf8())
+        assertEquals("/api/v1/chaoxing/login", request.path)
+        assertEquals("POST", request.method)
+        assertEquals("Bearer test-session", request.getHeader("Authorization"))
+        assertEquals("13800000000", body.getString("username"))
+        assertEquals("fixture-password", body.getString("password"))
+    }
+
+    @Test
+    fun distinguishesAFailedChaoxingLoginFromAnExpiredStudySession() {
+        respond(401, """{"detail":"学习通账号或密码错误"}""")
+        respond(200, """{"logged_in":false}""")
+        respond(401, """{"code":"AUTH_TOKEN_EXPIRED"}""")
+
+        repeat(2) {
+            assertProblem(ApiProblem.PLATFORM_LOGIN_FAILED) {
+                api.signInPlatform("test-session", LearningPlatform.CHAOXING, "fixture", "wrong-password")
+            }
+        }
+        assertProblem(ApiProblem.SESSION_EXPIRED) {
+            api.signInPlatform("expired-session", LearningPlatform.CHAOXING, "fixture", "fixture-password")
+        }
+    }
+
+    @Test
+    fun sendsWisdomTreeCredentialsThroughItsExistingLoginEndpoint() = runBlocking {
+        respond(200, """{"data":{"logged_in":true}}""")
+
+        api.signInPlatform("test-session", LearningPlatform.ZHIHUISHU, "fixture", "fixture-password")
+        val request = recordedRequest()
+        val body = JSONObject(request.body.readUtf8())
+        assertEquals("/api/v1/course/zhihuishu/password-login", request.path)
+        assertEquals("POST", request.method)
+        assertEquals("Bearer test-session", request.getHeader("Authorization"))
+        assertEquals("fixture", body.getString("username"))
+        assertEquals("fixture-password", body.getString("password"))
+    }
+
+    @Test
+    fun rejectsWisdomTreePasswordLoginWhenTheResponseDataReportsFailure() {
+        respond(200, """{"data":{"success":false}}""")
+
+        assertProblem(ApiProblem.PLATFORM_LOGIN_FAILED) {
+            api.signInPlatform("test-session", LearningPlatform.ZHIHUISHU, "fixture", "fixture-password")
+        }
+    }
+
+    @Test
+    fun platformPasswordLoginRequiresAnAffirmativeResult() {
+        respond(200, "{}")
+        respond(200, """{"data":{"message":"Login status unknown"}}""")
+
+        repeat(2) {
+            assertProblem(ApiProblem.INVALID_RESPONSE) {
+                api.signInPlatform("test-session", LearningPlatform.CHAOXING, "fixture", "fixture-password")
+            }
+        }
+    }
+
+    @Test
+    fun createsWisdomTreeQrSessionAndChecksItsOwnApprovalStatus() = runBlocking {
+        respond(200, """{"session_id":"fixture 1","qr_code":"$fixturePng"}""")
+        respond(200, """{"status":"scanned","qr_code":"$fixturePng"}""")
+        respond(200, """{"status":"success"}""")
+
+        val qr = api.startQrLogin("test-session", LearningPlatform.ZHIHUISHU)
+        assertEquals("fixture 1", qr.id)
+        val start = recordedRequest()
+        assertEquals("POST", start.method)
+        assertEquals("/api/v1/course/zhihuishu/qr-login", start.path)
+        assertEquals("Bearer test-session", start.getHeader("Authorization"))
+        assertEquals(0L, start.bodySize)
+
+        val scanned = api.qrLoginStatus("test-session", LearningPlatform.ZHIHUISHU, qr.id)
+        assertEquals(LearningQrStage.SCANNED, scanned.stage)
+        assertEquals(qr.image.toList(), scanned.image?.toList())
+        val approved = api.qrLoginStatus("test-session", LearningPlatform.ZHIHUISHU, qr.id)
+        assertEquals(LearningQrStage.APPROVED, approved.stage)
+        assertLearningGet("/api/v1/course/zhihuishu/login-status/fixture%201")
+        assertLearningGet("/api/v1/course/zhihuishu/login-status/fixture%201")
+    }
+
+    @Test
+    fun readsIcveScanConfirmationAndExpiryFromTheQrSession() = runBlocking {
+        respond(200, """{"scene_id":2814,"qr_code":"$fixturePng"}""")
+        respond(200, """{"logged_in":false,"scene_status":1}""")
+        respond(200, """{"logged_in":true,"scene_status":1}""")
+        respond(200, """{"logged_in":false,"status":"expired"}""")
+
+        val qr = api.startQrLogin("test-session", LearningPlatform.ICVE)
+        assertEquals("2814", qr.id)
+        assertLearningGet("/api/v1/icve/qrcode")
+        val stages = List(3) { api.qrLoginStatus("test-session", LearningPlatform.ICVE, qr.id).stage }
+        assertEquals(listOf(LearningQrStage.SCANNED, LearningQrStage.APPROVED, LearningQrStage.EXPIRED), stages)
+        repeat(3) { assertLearningGet("/api/v1/icve/qrcode/status/2814") }
+    }
+
+    @Test
+    fun reportsAnExpiredQrSessionWhenTheStatusEndpointNoLongerHasIt() = runBlocking {
+        respond(404, """{"detail":"登录二维码已失效"}""")
+        respond(410, "{}")
+
+        val stages = listOf(
+            api.qrLoginStatus("test-session", LearningPlatform.ICVE, "fixture").stage,
+            api.qrLoginStatus("test-session", LearningPlatform.ZHIHUISHU, "fixture").stage,
+        )
+        assertEquals(listOf(LearningQrStage.EXPIRED, LearningQrStage.EXPIRED), stages)
+    }
+
+    @Test
+    fun rejectsAnUnrecognizedQrStatusInsteadOfDisplayingWaiting() {
+        respond(200, "{}")
+
+        assertProblem(ApiProblem.INVALID_RESPONSE) {
+            api.qrLoginStatus("test-session", LearningPlatform.ICVE, "fixture")
+        }
+    }
+
+    @Test
+    fun aRejectedQrUpdateCannotApproveLoginEvenWithAnExistingPlatformSession() = runBlocking {
+        respond(200, """{"logged_in":true,"status":"expired"}""")
+        respond(200, """{"success":false,"status":"success"}""")
+
+        assertEquals(
+            LearningQrStage.EXPIRED,
+            api.qrLoginStatus("test-session", LearningPlatform.ICVE, "fixture").stage,
+        )
+        assertEquals(
+            LearningQrStage.FAILED,
+            api.qrLoginStatus("test-session", LearningPlatform.ZHIHUISHU, "fixture").stage,
+        )
+    }
+
+    @Test
+    fun retriesTemporaryQrStatusFailuresWithoutStartingAnotherQrSession() = runBlocking {
+        respond(200, """{"scene_id":"fixture","qr_code":"$fixturePng"}""")
+        respond(200, """{"logged_in":false}""")
+        respond(503, "{}")
+        respond(503, "{}")
+        respond(200, """{"logged_in":false,"scene_status":1}""")
+        respond(200, """{"logged_in":true}""")
+        val session = api.startQrLogin("test-session", LearningPlatform.ICVE)
+        val stages = mutableListOf<LearningQrStage>()
+        val pauses = mutableListOf<Long>()
+
+        awaitLearningQrApproval(
+            readStatus = { api.qrLoginStatus("test-session", LearningPlatform.ICVE, session.id) },
+            onProgress = { stages += it.stage },
+            pause = { pauses += it },
+        )
+
+        assertEquals(listOf(LearningQrStage.WAITING, LearningQrStage.SCANNED), stages)
+        assertEquals(listOf(2_000L, 2_000L, 4_000L, 6_000L, 2_000L), pauses)
+        assertLearningGet("/api/v1/icve/qrcode")
+        repeat(5) { assertLearningGet("/api/v1/icve/qrcode/status/fixture") }
+        assertEquals(6, server.requestCount)
+    }
+
+    @Test
+    fun stopsQrPollingWhenTheServerRateLimitsIt() {
+        respond(429, "{}")
+
+        assertProblem(ApiProblem.RATE_LIMITED) {
+            awaitLearningQrApproval(
+                readStatus = { api.qrLoginStatus("test-session", LearningPlatform.ICVE, "fixture") },
+                onProgress = { error("A rate limit must stop QR polling") },
+                pause = {},
+            )
+        }
+
+        assertEquals(1, server.requestCount)
+    }
+
+    @Test
+    fun clearingAnExpiredQrDoesNotHideTheStudySessionExpiry() {
+        respond(404, """{"code":"AUTH_TOKEN_EXPIRED"}""")
+
+        assertProblem(ApiProblem.SESSION_EXPIRED) {
+            api.qrLoginStatus("test-session", LearningPlatform.ICVE, "fixture")
+        }
+    }
+
+    @Test
+    fun rejectsQrImagesThatAreLinksRatherThanPngData() {
+        respond(200, """{"scene_id":"fixture","qr_code":"https://example.com/qr.png"}""")
+        assertProblem(ApiProblem.INVALID_RESPONSE) { api.startQrLogin("test-session", LearningPlatform.ICVE) }
+        assertLearningGet("/api/v1/icve/qrcode")
     }
 
     @Test
@@ -114,6 +495,82 @@ class StudyApiTest {
         assertEquals("GET", request.method)
         assertEquals("/api/v1/points/ledger?limit=50", request.path)
         assertEquals("Bearer test-session", request.getHeader("Authorization"))
+    }
+
+    @Test
+    fun loadsExistingDashboardTasksWithTheirReportedStatusAndProgress() = runBlocking {
+        respond(
+            200,
+            """{"data":{"tasks":[
+                {"task_id":"same","course_name":"数据结构","status":"running","updated_at":"2026-12-10T10:00:00+08:00","progress":{"completed_chapters":2,"total_chapters":5}},
+                {"task_id":"same","course_name":"数据结构","status":"queued","updated_at":"2026-12-10T09:30:00+08:00"}
+            ]}}""",
+        )
+        val task = api.dashboardTasks("test-session", DashboardTaskSource.CHAOXING).single()
+        assertEquals("数据结构", task.title)
+        assertEquals(DashboardTaskStatus.RUNNING, task.status)
+        assertEquals("2/5", task.progress)
+        assertLearningGet("/api/v1/course/tasks")
+    }
+
+    @Test
+    fun dashboardUsesTheKnownReadOnlyRoutesForEachSource() = runBlocking {
+        respond(200, """{"tasks":[]}""")
+        respond(200, """{"data":[]}""")
+        respond(200, """{"result":[]}""")
+        assertEquals(emptyList<DashboardTask>(), api.dashboardTasks("test-session", DashboardTaskSource.CHAOXING_ATTENDANCE))
+        assertEquals(emptyList<DashboardTask>(), api.dashboardTasks("test-session", DashboardTaskSource.ZHIHUISHU))
+        assertEquals(emptyList<DashboardTask>(), api.dashboardTasks("test-session", DashboardTaskSource.ICVE))
+        assertLearningGet("/api/v1/chaoxing/task-list")
+        assertLearningGet("/api/v1/course/zhihuishu/tasks")
+        assertLearningGet("/api/v1/icve/tasks")
+    }
+
+    @Test
+    fun loadsRechargeAmountsAndPointsFromServerConfig() = runBlocking {
+        respond(200, """{"tiers":[{"amount_yuan":"10.00","base_points":"200","bonus_points":"40","total_points":"240"}]}""")
+
+        val tier = api.rechargeTiers("test-session").single()
+        assertEquals("10", tier.amountYuan.toPlainString())
+        assertEquals("40", tier.bonusPoints?.toPlainString())
+        assertEquals("240", tier.totalPoints.toPlainString())
+        assertLearningGet("/api/v1/points/config")
+    }
+
+    @Test
+    fun exchangesRedeemCodeOnlyThroughTheAuthenticatedStudyServer() = runBlocking {
+        respond(200, """{"points":"45.50"}""")
+
+        assertEquals("45.5", api.redeemPoints("test-session", "fixture-code").toPlainString())
+        val request = recordedRequest()
+        assertEquals("/api/v1/points/redeem", request.path)
+        assertEquals("POST", request.method)
+        assertEquals("Bearer test-session", request.getHeader("Authorization"))
+        assertEquals("fixture-code", JSONObject(request.body.readUtf8()).getString("code"))
+        assertEquals(1, server.requestCount)
+    }
+
+    @Test
+    fun redeemRejectionDoesNotReportBadLoginOrCreditPoints() {
+        respond(400, """{"detail":"兑换码无效"}""")
+        respond(200, """{"success":false,"points":200}""")
+        respond(401, """{"code":"AUTH_TOKEN_EXPIRED"}""")
+
+        assertProblem(ApiProblem.REDEMPTION_REJECTED) { api.redeemPoints("test-session", "invalid-code") }
+        assertProblem(ApiProblem.REDEMPTION_REJECTED) { api.redeemPoints("test-session", "invalid-code") }
+        assertProblem(ApiProblem.SESSION_EXPIRED) { api.redeemPoints("test-session", "invalid-code") }
+        assertEquals(3, server.requestCount)
+    }
+
+    @Test
+    fun ambiguousRedemptionResponseTellsTheUserToCheckTheWallet() {
+        respond(503, """{"detail":"Service unavailable"}""")
+        respond(200, """{"success":true}""")
+
+        repeat(2) {
+            assertProblem(ApiProblem.REDEMPTION_UNCONFIRMED) { api.redeemPoints("test-session", "fixture-code") }
+        }
+        assertEquals(2, server.requestCount)
     }
 
     @Test
@@ -258,11 +715,11 @@ class StudyApiTest {
     @Test
     fun platformAuthorizationFailureKeepsTheStudySessionAndDoesNotTryAnotherEndpoint() {
         respond(401, """{"detail":"platform authorization required"}""")
-        assertProblem(ApiProblem.LEARNING_ACCESS) { api.courses("test-session", LearningPlatform.ZHIHUISHU) }
+        assertProblem(ApiProblem.PLATFORM_LOGIN_REQUIRED) { api.courses("test-session", LearningPlatform.ZHIHUISHU) }
         assertEquals(1, server.requestCount)
 
         respond(200, """{"logged_in":false,"courses":[]}""")
-        assertProblem(ApiProblem.LEARNING_ACCESS) { api.courses("test-session", LearningPlatform.ICVE) }
+        assertProblem(ApiProblem.PLATFORM_LOGIN_REQUIRED) { api.courses("test-session", LearningPlatform.ICVE) }
 
         respond(401, """{"detail":{"code":"AUTH_TOKEN_EXPIRED"}}""")
         assertProblem(ApiProblem.SESSION_EXPIRED) { api.chaoxingAttendance("test-session") }
@@ -282,8 +739,60 @@ class StudyApiTest {
         respond(401, """{"code":"PLATFORM_TOKEN_EXPIRED","detail":"Token has expired"}""")
         respond(401, """{"detail":"Platform token has expired"}""")
 
-        assertProblem(ApiProblem.LEARNING_ACCESS) { api.courses("test-session", LearningPlatform.ICVE) }
-        assertProblem(ApiProblem.LEARNING_ACCESS) { api.chaoxingAttendance("test-session") }
+        assertProblem(ApiProblem.PLATFORM_LOGIN_REQUIRED) { api.courses("test-session", LearningPlatform.ICVE) }
+        assertProblem(ApiProblem.PLATFORM_LOGIN_REQUIRED) { api.chaoxingAttendance("test-session") }
+    }
+
+    @Test
+    fun checksWisdomTreeAndIcveLoginBeforeLoadingProtectedContent() {
+        respond(200, """{"data":{"logged_in":false}}""")
+        respond(200, """{"logged_in":false}""")
+
+        assertProblem(ApiProblem.PLATFORM_LOGIN_REQUIRED) {
+            api.verifyLearningSession("test-session", LearningPlatform.ZHIHUISHU)
+        }
+        assertProblem(ApiProblem.PLATFORM_LOGIN_REQUIRED) {
+            api.verifyLearningSession("test-session", LearningPlatform.ICVE)
+        }
+        assertLearningGet("/api/v1/course/zhihuishu/status")
+        assertLearningGet("/api/v1/icve/status")
+    }
+
+    @Test
+    fun checksChaoxingCoursesBeforeDisplayingAttendanceThatCouldBeEmptyWithoutLogin() {
+        respond(400, """{"detail":"请先登录学习通"}""")
+
+        assertProblem(ApiProblem.PLATFORM_LOGIN_REQUIRED) {
+            api.verifyLearningSession("test-session", LearningPlatform.CHAOXING)
+        }
+        assertLearningGet("/api/v1/chaoxing/courses")
+    }
+
+    @Test
+    fun doesNotTreatPermissionDenialOrServerFailureAsMissingPlatformLogin() {
+        respond(403, """{"detail":"当前课程不可访问"}""")
+        respond(503, "{}")
+
+        assertProblem(ApiProblem.LEARNING_ACCESS) {
+            api.verifyLearningSession("test-session", LearningPlatform.ICVE)
+        }
+        assertProblem(ApiProblem.SERVER) {
+            api.verifyLearningSession("test-session", LearningPlatform.ZHIHUISHU)
+        }
+    }
+
+    @Test
+    fun allowsAnAuthorizedEmptyCatalogAndAnOlderServerWithoutTheStatusRoute() = runBlocking {
+        respond(200, """{"courses":[]}""")
+        respond(404, """{"detail":"Not Found"}""")
+        respond(200, """{"courses":[]}""")
+
+        api.verifyLearningSession("test-session", LearningPlatform.CHAOXING)
+        api.verifyLearningSession("test-session", LearningPlatform.ICVE)
+        assertEquals(emptyList<CourseEntry>(), api.courses("test-session", LearningPlatform.ICVE))
+        assertLearningGet("/api/v1/chaoxing/courses")
+        assertLearningGet("/api/v1/icve/status")
+        assertLearningGet("/api/v1/icve/courses")
     }
 
     @Test
@@ -331,5 +840,10 @@ class StudyApiTest {
 
     private fun respond(status: Int, body: String) {
         server.enqueue(MockResponse().setResponseCode(status).setBody(body))
+    }
+
+    private companion object {
+        const val fixturePng =
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jPHEAAAAASUVORK5CYII="
     }
 }

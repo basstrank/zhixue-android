@@ -18,6 +18,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedCard
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -29,7 +30,12 @@ import asia.iceleo.study.data.AttendanceEntry
 import asia.iceleo.study.data.AttendanceStatus
 import asia.iceleo.study.data.CourseContent
 import asia.iceleo.study.data.CourseEntry
+import asia.iceleo.study.data.DashboardTask
 import asia.iceleo.study.data.LessonEntry
+import asia.iceleo.study.data.serverInstant
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 
 @Composable
 internal fun CoursesScreen(
@@ -37,8 +43,26 @@ internal fun CoursesScreen(
     chooseForAttendance: Boolean,
     refresh: () -> Unit,
     openCourse: (String) -> Unit,
+    cachedAtMillis: Long? = null,
+    openTasks: (() -> Unit)? = null,
 ) {
     LearningList(if (chooseForAttendance) "选择课程" else "课程列表", courses, refresh) {
+        if (openTasks != null) item { OutlinedButton(onClick = openTasks) { Text("任务记录") } }
+        if (courses is LoadState.Ready && cachedAtMillis != null) {
+            item {
+                val savedAt = Instant.ofEpochMilli(cachedAtMillis).atZone(ZoneId.systemDefault())
+                Surface(
+                    color = MaterialTheme.colorScheme.secondaryContainer,
+                    shape = MaterialTheme.shapes.small,
+                ) {
+                    Text(
+                        text = "离线缓存 · 保存于 ${savedAt.format(CourseCacheTimeFormat)}",
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        style = MaterialTheme.typography.labelMedium,
+                    )
+                }
+            }
+        }
         when (courses) {
             is LoadState.Ready -> if (courses.value.isEmpty()) {
                 item { Text("暂无课程") }
@@ -66,16 +90,86 @@ internal fun CoursesScreen(
     }
 }
 
+private val CourseCacheTimeFormat = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm")
+
 @Composable
 internal fun ChaoxingAttendanceScreen(
     records: LoadState<List<AttendanceEntry>>,
     refresh: () -> Unit,
+    pending: LoadState<List<AttendanceEntry>> = LoadState.Idle,
+    submission: AttendanceSubmission? = null,
+    openAttendance: ((AttendanceEntry) -> Unit)? = null,
 ) {
-    LearningList("签到历史", records, refresh) {
+    LearningList("待签到活动", if (pending is LoadState.Ready || records is LoadState.Ready) LoadState.Ready(Unit) else pending, refresh) {
+        if (submission != null) item { AttendanceFeedback(submission) }
+        if (pending is LoadState.Ready) {
+            attendanceItems(pending.value, "暂无待签到活动", openAttendance, submission)
+        } else {
+            loadStatus(pending, refresh)
+        }
+        item { LearningGroupTitle("签到历史") }
         if (records is LoadState.Ready) {
             attendanceItems(records.value, "暂无签到历史")
         } else {
             loadStatus(records, refresh)
+        }
+    }
+}
+
+@Composable
+internal fun AttendanceActivityScreen(
+    title: String,
+    activities: LoadState<List<AttendanceEntry>>,
+    refresh: () -> Unit,
+    submission: AttendanceSubmission?,
+    openAttendance: (AttendanceEntry) -> Unit,
+    header: (@Composable () -> Unit)? = null,
+) {
+    LearningList(title, activities, refresh, header) {
+        if (submission != null) item { AttendanceFeedback(submission) }
+        if (activities is LoadState.Ready) {
+            attendanceItems(activities.value, "暂无待签到活动", openAttendance, submission)
+        } else {
+            loadStatus(activities, refresh)
+        }
+    }
+}
+
+@Composable
+internal fun ChaoxingAttendanceHistoryScreen(
+    records: LoadState<List<AttendanceEntry>>,
+    refresh: () -> Unit,
+    openTasks: () -> Unit,
+) {
+    LearningList("签到记录", records, refresh, header = {
+        OutlinedButton(onClick = openTasks) { Text("后台任务历史") }
+    }) {
+        if (records is LoadState.Ready) {
+            val zone = ZoneId.systemDefault()
+            val today = java.time.LocalDate.now(zone)
+            val todaysRecords = records.value.filter { record ->
+                record.time?.let(::serverInstant)?.atZone(zone)?.toLocalDate() == today
+            }
+            val signed = todaysRecords.count { it.status == AttendanceStatus.SIGNED }
+            val failed = todaysRecords.count { it.status == AttendanceStatus.FAILED }
+            item { Text("今日 ${todaysRecords.size} 条，成功 $signed 条，失败 $failed 条") }
+            attendanceItems(records.value, "暂无签到历史")
+        } else {
+            loadStatus(records, refresh)
+        }
+    }
+}
+
+@Composable
+internal fun CourseLookupScreen(catalog: LoadState<List<CourseEntry>>, retry: () -> Unit) {
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(20.dp),
+    ) {
+        if (catalog is LoadState.Ready) {
+            item { Text("课程列表已更新，请返回后重新选择。") }
+        } else {
+            loadStatus(catalog, retry)
         }
     }
 }
@@ -86,17 +180,45 @@ internal fun CourseDetailScreen(
     content: LoadState<CourseContent>,
     attendance: Boolean,
     refresh: () -> Unit,
+    taskControls: (@Composable () -> Unit)? = null,
+    attendanceSubmission: AttendanceSubmission? = null,
+    openAttendance: ((AttendanceEntry) -> Unit)? = null,
 ) {
-    LearningList(
-        title = if (attendance) "签到活动" else "课程内容",
-        loadState = content,
-        refresh = refresh,
-        header = { OutlinedCard(Modifier.fillMaxWidth()) { CourseSummary(course) } },
-    ) {
-        when (val value = (content as? LoadState.Ready)?.value) {
-            is CourseContent.Attendance -> attendanceItems(value.entries, "这门课暂无签到活动")
-            is CourseContent.Lessons -> lessonItems(value.entries)
-            null -> loadStatus(content, refresh)
+    Column(Modifier.fillMaxSize()) {
+        if (taskControls != null) {
+            Column(Modifier.padding(horizontal = 20.dp, vertical = 8.dp)) { taskControls() }
+        }
+        LearningList(
+            title = if (attendance) "签到活动" else "课程内容",
+            loadState = content,
+            refresh = refresh,
+            header = { OutlinedCard(Modifier.fillMaxWidth()) { CourseSummary(course) } },
+        ) {
+            if (attendanceSubmission != null) item { AttendanceFeedback(attendanceSubmission) }
+            when (val value = (content as? LoadState.Ready)?.value) {
+                is CourseContent.Attendance -> attendanceItems(
+                    value.entries.sortedBy { it.target == null }, "这门课暂无签到活动", openAttendance, attendanceSubmission,
+                )
+                is CourseContent.Lessons -> lessonItems(value.entries)
+                null -> loadStatus(content, refresh)
+            }
+        }
+    }
+}
+
+@Composable
+internal fun CourseTaskHistoryScreen(
+    title: String,
+    tasks: LoadState<List<DashboardTask>>,
+    refresh: () -> Unit,
+    open: (String) -> Unit,
+) {
+    LearningList(title, tasks, refresh) {
+        if (tasks is LoadState.Ready) {
+            if (tasks.value.isEmpty()) item { Text("暂无任务记录") }
+            items(tasks.value) { task -> DashboardTaskCard(task) { task.id?.let(open) } }
+        } else {
+            loadStatus(tasks, refresh)
         }
     }
 }
@@ -188,7 +310,12 @@ private fun LazyListScope.lessonItems(lessons: List<LessonEntry>) {
     }
 }
 
-private fun LazyListScope.attendanceItems(records: List<AttendanceEntry>, emptyMessage: String) {
+private fun LazyListScope.attendanceItems(
+    records: List<AttendanceEntry>,
+    emptyMessage: String,
+    openAttendance: ((AttendanceEntry) -> Unit)? = null,
+    submission: AttendanceSubmission? = null,
+) {
     if (records.isEmpty()) item { Text(emptyMessage) }
     items(records) { record ->
         OutlinedCard(Modifier.fillMaxWidth()) {
@@ -205,6 +332,17 @@ private fun LazyListScope.attendanceItems(records: List<AttendanceEntry>, emptyM
                         else -> MaterialTheme.colorScheme.onSurfaceVariant
                     },
                 )
+                val target = record.target
+                if (openAttendance != null && record.status == AttendanceStatus.NOT_SIGNED) {
+                    if (target != null) {
+                        OutlinedButton(
+                            enabled = submission?.result != LoadState.Loading && submission?.blocks(target) != true,
+                            onClick = { openAttendance(record) },
+                        ) { Text("提交签到") }
+                    } else {
+                        LearningDescription("请在对应平台确认活动要求。")
+                    }
+                }
             }
         }
     }

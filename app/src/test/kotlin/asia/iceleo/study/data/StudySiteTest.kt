@@ -9,15 +9,7 @@ import org.junit.Test
 
 class StudySiteTest {
     @Test
-    fun everyPageOpensOnTheStudyOrigin() {
-        StudyPage.entries.forEach { page ->
-            val target = checkNotNull(secureWebUrl(page.url))
-            assertTrue(isStudyOrigin(target))
-        }
-    }
-
-    @Test
-    fun onlyTheExactHttpsOriginIsKeptInTheInAppPage() {
+    fun firstPartyResourcesRequireTheExactHttpsOrigin() {
         assertTrue(isStudyOrigin(checkNotNull(secureWebUrl("https://study.iceleo.asia:443/wallet"))))
         assertFalse(isStudyOrigin(checkNotNull(secureWebUrl("https://study.iceleo.asia.example.org"))))
         assertFalse(isStudyOrigin(checkNotNull(secureWebUrl("https://study.iceleo.asia:8443/wallet"))))
@@ -33,15 +25,11 @@ class StudySiteTest {
     }
 
     @Test
-    fun onlyTheFiveStudyOriginLearningLinksOpenNativeDestinations() {
+    fun allFiveLearningPagesMapToTheirNativeDestinations() {
         assertEquals(5, LearningPage.entries.size)
         LearningPage.entries.forEach { learning ->
             assertEquals(learning, LearningPage.forName(learning.page.name))
-            assertEquals(learning, LearningPage.forUrl(learning.page.url + "/?from=menu"))
         }
-        assertNull(LearningPage.forUrl("https://study.iceleo.asia.example.org/icve-signin"))
-        assertNull(LearningPage.forUrl("https://study.iceleo.asia:8443/icve-signin"))
-        assertNull(LearningPage.forUrl("https://study.iceleo.asia/tutorial.html"))
         assertNull(LearningPage.forName(StudyPage.WALLET.name))
     }
 }

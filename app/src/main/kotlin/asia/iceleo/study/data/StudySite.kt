@@ -2,27 +2,28 @@ package asia.iceleo.study.data
 
 import java.net.URI
 import java.net.URISyntaxException
-import org.json.JSONObject
 
-internal enum class StudyPage(val path: String, val title: String) {
-    CHAOXING_COURSES("/chaoxing-fanya", "学习通课程"),
-    CHAOXING_ATTENDANCE("/chaoxing-signin", "学习通签到记录"),
-    ZHIHUISHU_COURSES("/zhihuishu-panel", "智慧树课程"),
-    ICVE_COURSES("/icve-fanya", "智慧职教课程"),
-    ICVE_ATTENDANCE("/icve-signin", "智慧职教签到记录"),
-    WALLET("/wallet", "R 点钱包"),
-    SHOP("/shop", "商城与订单"),
-    VAULT("/vault", "密码夹"),
-    INVITE("/invite", "邀请得 R 点"),
-    ACCOUNT("/account", "账号设置"),
-    FEEDBACK("/feedback", "反馈与建议"),
-    ANNOUNCEMENTS("/announcements", "公告原文"),
-    TUTORIAL("/tutorial.html", "使用教程"),
-    REGISTER("/register", "创建账号"),
-    RECOVER_PASSWORD("/forgot-password", "找回密码"),
-    ;
+internal const val STUDY_REGISTER_PATH = "/register"
 
-    val url: String get() = STUDY_ORIGIN + path
+internal enum class StudyPage(val title: String) {
+    DASHBOARD("工作台"),
+    CHAOXING_COURSES("学习通课程"),
+    CHAOXING_ATTENDANCE("学习通签到记录"),
+    ZHIHUISHU_COURSES("智慧树课程"),
+    ICVE_COURSES("智慧职教课程"),
+    ICVE_ATTENDANCE("智慧职教签到记录"),
+    WALLET("R 点钱包"),
+    SHOP("商城与订单"),
+    SHOP_ORDERS("我的商城订单"),
+    VAULT("密码夹"),
+    INVITE("邀请得 R 点"),
+    ACCOUNT("账号设置"),
+    FEEDBACK("反馈与建议"),
+    ANNOUNCEMENTS("公告原文"),
+    TUTORIAL("使用教程"),
+    PRIVACY("隐私与权限"),
+    REGISTER("创建账号"),
+    RECOVER_PASSWORD("找回密码"),
 }
 
 internal fun secureWebUrl(rawUrl: String): URI? {
@@ -41,25 +42,4 @@ internal fun isStudyOrigin(uri: URI): Boolean =
         uri.host.equals("study.iceleo.asia", ignoreCase = true) &&
         uri.userInfo == null && (uri.port == -1 || uri.port == 443)
 
-internal class StudySession(val accessToken: String, val platformToken: String?) {
-    fun webSessionScript(): String {
-        val origin = JSONObject.quote(STUDY_ORIGIN)
-        val access = JSONObject.quote(accessToken)
-        val platform = platformToken?.let(JSONObject::quote) ?: "null"
-        return """
-            (() => {
-                if (window.top !== window || window.location.origin !== $origin) return;
-                const storage = window.sessionStorage;
-                if (storage.getItem("zhixue_android_session_initialized")) return;
-                storage.setItem("zhixue_android_session_initialized", "1");
-                storage.setItem("auth_token", $access);
-                const platformToken = $platform;
-                if (platformToken === null) {
-                    storage.removeItem("shuake_token");
-                } else {
-                    storage.setItem("shuake_token", platformToken);
-                }
-            })();
-        """.trimIndent()
-    }
-}
+internal class StudySession(val accessToken: String, val platformToken: String?)
