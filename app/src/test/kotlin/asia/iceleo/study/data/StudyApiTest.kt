@@ -5,6 +5,7 @@ import kotlinx.coroutines.runBlocking
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import okhttp3.mockwebserver.RecordedRequest
+import okhttp3.mockwebserver.SocketPolicy
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -16,6 +17,122 @@ import org.junit.Test
 class StudyApiTest {
     private lateinit var server: MockWebServer
     private lateinit var api: StudyApi
+
+    @Test
+    fun chaoxingStartExplainsTheActualPointsShortfallWithoutEchoingTheResponse() {
+        respond(402, """{"detail":"r点余额不足（当前 1.60，至少需要 2）。请先充值后再开始刷课。"}""")
+        val error = assertThrows(StudyApiException::class.java) {
+            runBlocking { api.startChaoxingTask("session", "12_34", CourseTaskOptions(2.0)) }
+        }
+        assertEquals(402, error.httpStatus)
+        assertEquals(ApiProblem.INSUFFICIENT_POINTS, error.problem)
+        assertEquals("R 点余额不足。当前 1.60 R 点，至少需要 2.00 R 点，还差 0.40 R 点。", error.message)
+        assertEquals(1, server.requestCount)
+    }
+
+    @Test
+    fun pointsErrorsUseTheReturnedAmountsOrASafeFallbackAcrossPlatforms() {
+        respond(402, """{"detail":{"message":"R 点余额不足（当前 3.25，至少需要 5.50） token=private"}}""")
+        val error = assertThrows(StudyApiException::class.java) {
+            runBlocking { api.startZhihuishuTask("session", "course", CourseTaskOptions()) }
+        }
+        assertEquals("R 点余额不足。当前 3.25 R 点，至少需要 5.50 R 点，还差 2.25 R 点。", error.message)
+        val invalidDetails = listOf(
+            "not json",
+            """{"detail":"未知错误 token=private"}""",
+            """{"detail":"r点余额不足（当前 12，至少需要 2）"}""",
+        )
+        for (body in invalidDetails) {
+            respond(402, body)
+            val failure = assertThrows(StudyApiException::class.java) {
+                runBlocking { api.startIcveTask("session", "course", false) }
+            }
+            assertEquals(ApiProblem.INSUFFICIENT_POINTS, failure.problem)
+            assertEquals(ApiProblem.INSUFFICIENT_POINTS.message, failure.message)
+        }
+        assertEquals(4, server.requestCount)
+    }
+
+    @Test
+    fun rejectedStartsNeverAcceptAStaleTaskIdOrPromptForAnEmailPassword() {
+        respond(200, """{"success":false,"message":"r点余额不足","task_id":"old"}""")
+        respond(200, """{"data":{"status":false,"message":"R 点余额不足","task_id":"old"}}""")
+        respond(400, """{"detail":"r点余额不足"}""")
+        repeat(3) {
+            assertProblem(ApiProblem.INSUFFICIENT_POINTS) {
+                api.startChaoxingTask("session", "12_34", CourseTaskOptions())
+            }
+        }
+        respond(200, """{"status":false,"task_id":"old"}""")
+        assertProblem(ApiProblem.REJECTED) { api.startIcveTask("session", "course", true) }
+        for (status in listOf(400, 422)) {
+            respond(status, """{"detail":"invalid speed"}""")
+            assertProblem(ApiProblem.COURSE_TASK_INVALID) {
+                api.startChaoxingTask("session", "12_34", CourseTaskOptions())
+            }
+        }
+        assertEquals(6, server.requestCount)
+    }
+
+    @Test
+    fun taskStartKeepsExplicitLoginErrorsAheadOfHttpFallbacks() {
+        respond(404, """{"code":"AUTH_TOKEN_EXPIRED"}""")
+        respond(405, """{"detail":{"code":"PLATFORM_TOKEN_EXPIRED"}}""")
+        respond(409, """{"code":"AUTH_INVALID_TOKEN"}""")
+        respond(402, """{"detail":"请先登录学习通"}""")
+        assertProblem(ApiProblem.SESSION_EXPIRED) {
+            api.startZhihuishuTask("session", "course", CourseTaskOptions())
+        }
+        assertProblem(ApiProblem.PLATFORM_LOGIN_REQUIRED) {
+            api.startZhihuishuTask("session", "course", CourseTaskOptions())
+        }
+        assertProblem(ApiProblem.SESSION_EXPIRED) {
+            api.startIcveTask("session", "course", true)
+        }
+        assertProblem(ApiProblem.PLATFORM_LOGIN_REQUIRED) {
+            api.startChaoxingTask("session", "12_34", CourseTaskOptions())
+        }
+        assertEquals(4, server.requestCount)
+    }
+
+    @Test
+    fun zhihuishuStillFallsBackWhenOnlyTheNewRouteIsMissing() = runBlocking {
+        respond(404, """{"detail":"Not Found"}""")
+        respond(200, """{"task_id":"legacy-task"}""")
+        assertEquals("legacy-task", api.startZhihuishuTask("session", "course", CourseTaskOptions()))
+        assertEquals("/api/v1/course/zhihuishu/tasks/course", recordedRequest().path)
+        assertEquals("/api/v1/course/zhihuishu/course/start", recordedRequest().path)
+        assertEquals(2, server.requestCount)
+    }
+
+    @Test
+    fun aConnectionLostAfterSendingTheTaskIsNotSafeToRepeatEvenWhenOffline() {
+        val offline = StudyApi(server.url("/api/v1").toString(), networkAvailable = { false })
+        server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AFTER_REQUEST))
+        assertProblem(ApiProblem.COURSE_TASK_UNCONFIRMED) {
+            offline.startChaoxingTask("session", "12_34", CourseTaskOptions())
+        }
+        assertEquals(1, server.requestCount)
+    }
+
+    @Test
+    fun offlineBeforeOpeningTheConnectionDoesNotLeaveAnUnconfirmedTask() {
+        val offline = StudyApi(networkAvailable = { false }, openConnection = { throw java.io.IOException() })
+        assertProblem(ApiProblem.OFFLINE) {
+            offline.startChaoxingTask("session", "12_34", CourseTaskOptions())
+        }
+        assertEquals(0, server.requestCount)
+    }
+
+    @Test
+    fun pointsAndParameterMessagesAreScopedToTaskCreation() {
+        respond(402, """{"detail":"r点余额不足"}""")
+        assertProblem(ApiProblem.REJECTED) { api.stopChaoxingTask("session", "task-42") }
+        respond(422, """{"detail":"invalid login"}""")
+        assertProblem(ApiProblem.PLATFORM_LOGIN_FAILED) {
+            api.signInPlatform("session", LearningPlatform.CHAOXING, "user", "pass")
+        }
+    }
 
     @Test
     fun conflictingCourseStartStillPointsToTheExistingTask() {

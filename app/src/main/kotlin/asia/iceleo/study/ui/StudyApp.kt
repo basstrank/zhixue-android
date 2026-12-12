@@ -194,6 +194,9 @@ internal fun SignedInApp(
     val openTask: (DashboardTaskSource, String) -> Unit = { source, taskId ->
         nav.navigate("dashboard/task?source=${source.name}&id=${Uri.encode(taskId)}") { launchSingleTop = true }
     }
+    val openTaskHistory: (DashboardTaskSource) -> Unit = { source ->
+        nav.navigate("courses/task-history/${source.name}") { launchSingleTop = true }
+    }
     val openPage: (StudyPage) -> Unit = remember(nav, openStudyPage) {
         { page ->
             when (page) {
@@ -309,12 +312,25 @@ internal fun SignedInApp(
                 val source = DashboardTaskSource.entries.firstOrNull {
                     it.name == destination.arguments?.getString("source") && it.statusPath != null
                 } ?: return@composable
+                val courseKey = remember(destination) {
+                    val previous = nav.previousBackStackEntry
+                    val page = LearningPage.forName(source.page.name)
+                    val course = previous?.arguments?.getString("course")
+                    if (page != null && course != null) CourseTaskKey(page, course) else null
+                }
+                val receipt = latestState.courseTaskReceipts[courseKey] as? LoadState.Failed
                 LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { model.loadDashboardTasks() }
                 CourseTaskHistoryScreen(
                     title = "${source.title}任务",
                     tasks = latestState.dashboardTasks[source] ?: LoadState.Idle,
                     refresh = model::loadDashboardTasks,
                     open = { openTask(source, it) },
+                    confirmMissing = if (courseKey != null && receipt?.problem == ApiProblem.COURSE_TASK_UNCONFIRMED) {
+                        {
+                            model.dismissCourseTaskFailure(courseKey, ApiProblem.COURSE_TASK_UNCONFIRMED)
+                            nav.popBackStack()
+                        }
+                    } else null,
                 )
             }
             composable(DASHBOARD_TASK_DETAIL) { destination ->
@@ -359,7 +375,7 @@ internal fun SignedInApp(
                                         model.signOut(error.problem.message)
                                         break
                                     }
-                                    if (error.httpStatus == 404) {
+                                    if (error.problem == ApiProblem.REJECTED && error.httpStatus == 404) {
                                         missingStatusCount++
                                         val canRetry = source == DashboardTaskSource.CHAOXING && missingStatusCount < 3
                                         statusError = LoadState.Failed(
@@ -533,7 +549,11 @@ internal fun SignedInApp(
                                 receipt = latestState.courseTaskReceipts[taskKey] ?: LoadState.Idle,
                                 start = { model.startCourseTask(taskKey, it) },
                                 openTask = { openTask(source, it) },
-                                onPlatformExpired = { openPlatformLogin(page.platform) },
+                                openTasks = { openTaskHistory(source) },
+                                openWallet = {
+                                    model.dismissCourseTaskFailure(taskKey, ApiProblem.INSUFFICIENT_POINTS)
+                                    openPage(StudyPage.WALLET)
+                                },
                             )
                         }
                     } else null
@@ -564,9 +584,7 @@ internal fun SignedInApp(
                                 launchSingleTop = true
                             }
                         },
-                        openTasks = learning.courseTaskSource()?.let { source ->
-                            { nav.navigate("courses/task-history/${source.name}") { launchSingleTop = true } }
-                        },
+                        openTasks = learning.courseTaskSource()?.let { source -> { openTaskHistory(source) } },
                         openAccount = { openPlatformLogin(learning.platform) },
                     )
                     return@composable

@@ -375,8 +375,8 @@ internal class StudyViewModel(
         if (courseId.isNullOrBlank()) return
         val detail = current.learning.detail
         if (detail?.page != key.page || detail.courseKey != key.courseKey || detail.content !is LoadState.Ready) return
-        val previous = current.courseTaskReceipts[key]
-        if ((previous as? LoadState.Failed)?.problem in setOf(ApiProblem.NETWORK, ApiProblem.SERVER, ApiProblem.INVALID_RESPONSE)) return
+        val previous = current.courseTaskReceipts[key] as? LoadState.Failed
+        if (previous?.problem == ApiProblem.COURSE_TASK_UNCONFIRMED) return
 
         updateSignedIn { it.copy(courseTaskReceipts = it.courseTaskReceipts + (key to LoadState.Loading)) }
         courseTaskCreationRequests[key] = viewModelScope.launch {
@@ -387,12 +387,21 @@ internal class StudyViewModel(
                     LearningPlatform.ZHIHUISHU -> api.startZhihuishuTask(token, courseId, options)
                     LearningPlatform.ICVE -> api.startIcveTask(token, courseId, options.emailNotify)
                 }
-            }) { state, result ->
-                val receipt = if (result is LoadState.Failed &&
-                    result.problem in setOf(ApiProblem.NETWORK, ApiProblem.SERVER, ApiProblem.INVALID_RESPONSE)
-                ) result.copy(message = "暂未确认任务是否创建，请先查看任务记录。") else result
+            }, key.page.platform) { state, result ->
+                val receipt = if (result is LoadState.Failed && result.problem == ApiProblem.INVALID_RESPONSE) {
+                    val problem = ApiProblem.COURSE_TASK_UNCONFIRMED
+                    LoadState.Failed(problem.message, problem)
+                } else result
                 state.copy(courseTaskReceipts = state.courseTaskReceipts + (key to receipt))
             }
+        }
+    }
+
+    fun dismissCourseTaskFailure(key: CourseTaskKey, problem: ApiProblem) {
+        updateSignedIn { state ->
+            val receipt = state.courseTaskReceipts[key] as? LoadState.Failed
+            if (receipt?.problem == problem) state.copy(courseTaskReceipts = state.courseTaskReceipts - key)
+            else state
         }
     }
 
@@ -763,10 +772,12 @@ internal class StudyViewModel(
         }
         val detail = active.learning.detail
         if (detail?.page?.platform == platform) courseRequest?.takeUnless { it === running }?.cancel()
+        // A denied start has no receipt. Keep other courses' in-flight and confirmed requests.
+        val deniedStart = courseTaskCreationRequests.entries.firstOrNull { it.value === running }?.key
         invalidatedCatalogCaches.add(platform)
         updateSignedIn { state ->
             val learning = state.learning
-            state.copy(learning = learning.copy(
+            val reset = learning.copy(
                 catalogs = if (denied == null) learning.catalogs - platform else learning.catalogs + (platform to denied),
                 cachedCatalogs = learning.cachedCatalogs - platform,
                 chaoxingAttendance = if (platform == LearningPlatform.CHAOXING) denied ?: LoadState.Idle
@@ -777,7 +788,11 @@ internal class StudyViewModel(
                     else learning.chaoxingChatAttendance,
                 attendanceSubmission = learning.attendanceSubmission?.takeUnless { it.page.platform == platform },
                 detail = if (detail?.page?.platform == platform) denied?.let { detail.copy(content = it) } else detail,
-            ))
+            )
+            state.copy(
+                learning = reset,
+                courseTaskReceipts = if (deniedStart == null) state.courseTaskReceipts else state.courseTaskReceipts - deniedStart,
+            )
         }
         withContext(NonCancellable) {
             sessionPersistenceLock.withLock { if (isActiveSession(session)) courseCache?.clear(platform) }
@@ -799,7 +814,7 @@ internal class StudyViewModel(
                 signOut(exception.message)
                 return
             }
-            val failed = LoadState.Failed(exception.problem.message, exception.problem)
+            val failed = LoadState.Failed(exception.message, exception.problem)
             if (platform != null && exception.problem == ApiProblem.PLATFORM_LOGIN_REQUIRED) {
                 invalidatePlatform(session, platform, failed)
                 return

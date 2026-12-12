@@ -282,7 +282,8 @@ class LearningScreensTest {
                         receipt.value = LoadState.Ready("fixture-task")
                     },
                     openTask = { opened = it },
-                    onPlatformExpired = {},
+                    openTasks = {},
+                    openWallet = {},
                 )
             }
         }

@@ -57,7 +57,10 @@ internal enum class ApiProblem(val message: String) {
     PLATFORM_LOGIN_REQUIRED("请先登录对应的学习平台账号。"),
     LEARNING_ACCESS("平台授权不可用，请检查平台账号授权后重试。"),
     LEARNING_UNAVAILABLE("平台暂未提供这门课程的内容。"),
+    INSUFFICIENT_POINTS("R 点余额不足，请充值或兑换 R 点后再试。"),
+    COURSE_TASK_INVALID("任务参数未通过校验，请核对课程和学习配置。"),
     COURSE_TASK_ACTIVE("已有任务在运行，请返回任务记录查看。"),
+    COURSE_TASK_UNCONFIRMED("暂未确认任务是否创建，请先查看任务记录。"),
     PLATFORM_LOGIN_FAILED("平台未接受登录，请核对账号和密码后重试。"),
     QR_LOGIN_EXPIRED("二维码已失效，请重新生成。"),
     QR_LOGIN_FAILED("扫码授权未完成，请重新生成二维码后重试。"),
@@ -68,7 +71,8 @@ internal enum class ApiProblem(val message: String) {
 internal class StudyApiException(
     val problem: ApiProblem,
     val httpStatus: Int? = null,
-) : Exception(problem.message)
+    override val message: String = problem.message,
+) : Exception(message)
 
 internal class StudyApi(
     private val apiBase: String = "$STUDY_ORIGIN/api/v1",
@@ -101,7 +105,7 @@ internal class StudyApi(
         ) throw StudyApiException(ApiProblem.REJECTED)
         val response = request(
             path, token, body, method = method, fixedLengthBody = true,
-            nativeOperation = true, responseCharLimit = responseCharLimit,
+            kind = RequestKind.NATIVE, responseCharLimit = responseCharLimit,
             onRequestBodySent = onRequestBodySent,
         )
         if (response is JSONObject) {
@@ -249,18 +253,17 @@ internal class StudyApi(
 
     suspend fun stopChaoxingTask(token: String, id: String) {
         val response = request(
-            "/course/task/${taskPathSegment(id)}/stop", token, learning = true,
+            "/course/task/${taskPathSegment(id)}/stop", token, kind = RequestKind.LEARNING,
             post = true, fixedLengthBody = true, allowEmptyResponse = true,
         ) as? JSONObject ?: throw StudyApiException(ApiProblem.INVALID_RESPONSE)
-        if (response.expiredStudySession()) throw StudyApiException(ApiProblem.SESSION_EXPIRED)
-        if (response.requiresPlatformLogin()) throw StudyApiException(ApiProblem.PLATFORM_LOGIN_REQUIRED)
+        response.checkLearningSession()
         if (response.opt("status") == false || response.opt("success") == false) {
             throw StudyApiException(ApiProblem.REJECTED)
         }
     }
 
     suspend fun startChaoxingTask(token: String, courseId: String, options: CourseTaskOptions): String {
-        if (courseId.isBlank() || options.speed !in 1.0..2.0) throw StudyApiException(ApiProblem.REJECTED)
+        if (courseId.isBlank() || options.speed !in 1.0..2.0) throw StudyApiException(ApiProblem.COURSE_TASK_INVALID)
         val body = JSONObject()
             .put("platform", "chaoxing")
             .put("username", "")
@@ -277,7 +280,7 @@ internal class StudyApi(
     }
 
     suspend fun startZhihuishuTask(token: String, courseId: String, options: CourseTaskOptions): String {
-        if (courseId.isBlank() || options.speed !in 0.5..2.0) throw StudyApiException(ApiProblem.REJECTED)
+        if (courseId.isBlank() || options.speed !in 0.5..2.0) throw StudyApiException(ApiProblem.COURSE_TASK_INVALID)
         val body = JSONObject().put("course_id", courseId)
             .put("speed", options.speed)
             .put("auto_answer", false)
@@ -285,13 +288,13 @@ internal class StudyApi(
         return try {
             startCourseTask("/course/zhihuishu/tasks/course", token, body)
         } catch (error: StudyApiException) {
-            if (error.httpStatus != 404 && error.httpStatus != 405) throw error
+            if (error.problem != ApiProblem.REJECTED || error.httpStatus !in setOf(404, 405)) throw error
             startCourseTask("/course/zhihuishu/course/start", token, body)
         }
     }
 
     suspend fun startIcveTask(token: String, courseId: String, emailNotify: Boolean): String {
-        if (courseId.isBlank()) throw StudyApiException(ApiProblem.REJECTED)
+        if (courseId.isBlank()) throw StudyApiException(ApiProblem.COURSE_TASK_INVALID)
         val body = JSONObject().put("course_ids", JSONArray().put(courseId))
             .put("speed_type", "progress")
             .put("answer_source", "none")
@@ -300,15 +303,22 @@ internal class StudyApi(
     }
 
     private suspend fun startCourseTask(path: String, token: String, body: JSONObject): String {
-        val response = try {
-            learningRequest(path, token, body) as? JSONObject ?: throw StudyApiException(ApiProblem.INVALID_RESPONSE)
-        } catch (error: StudyApiException) {
-            if (error.httpStatus != 409) throw error
-            throw StudyApiException(ApiProblem.COURSE_TASK_ACTIVE, error.httpStatus)
+        val response = request(path, token, body, kind = RequestKind.COURSE_START, fixedLengthBody = true)
+            as? JSONObject ?: throw StudyApiException(ApiProblem.INVALID_RESPONSE)
+        val results = listOfNotNull(response, response.optJSONObject("data"))
+        results.forEach { it.checkLearningSession() }
+        val id = results.firstNotNullOfOrNull { result ->
+            result.opt("task_id")?.takeIf { it is String || it is Number }?.toString()
         }
-        val id = response.opt("task_id") ?: response.optJSONObject("data")?.opt("task_id")
-        return (if (id is String || id is Number) id.toString() else "")
-            .takeIf { it.isNotBlank() && it.length <= 160 && it != "." && it != ".." }
+        val rejected = results.any {
+            !it.optBoolean("success", true) || !it.optBoolean("status", true)
+        }
+        if (rejected || id == null) {
+            val failure = results.firstOrNull { it.reportsInsufficientPoints() }
+            if (failure != null) throw insufficientPoints(failure)
+            if (rejected) throw StudyApiException(ApiProblem.REJECTED)
+        }
+        return id?.takeIf { it.isNotBlank() && it.length <= 160 && it != "." && it != ".." }
             ?: throw StudyApiException(ApiProblem.INVALID_RESPONSE)
     }
 
@@ -433,10 +443,9 @@ internal class StudyApi(
     }
 
     private suspend fun attendanceResponse(path: String, token: String, body: JSONObject): JSONObject {
-        val response = request(path, token, body, learning = true, fixedLengthBody = true) as? JSONObject
+        val response = request(path, token, body, kind = RequestKind.LEARNING, fixedLengthBody = true) as? JSONObject
             ?: throw StudyApiException(ApiProblem.INVALID_RESPONSE)
-        if (response.expiredStudySession()) throw StudyApiException(ApiProblem.SESSION_EXPIRED)
-        if (response.requiresPlatformLogin()) throw StudyApiException(ApiProblem.PLATFORM_LOGIN_REQUIRED)
+        response.checkLearningSession()
         return response
     }
 
@@ -458,15 +467,10 @@ internal class StudyApi(
         }
     }
 
-    private suspend fun learningRequest(path: String, token: String, body: JSONObject? = null): Any {
-        val response = request(path, token, body, learning = true, fixedLengthBody = body != null)
+    private suspend fun learningRequest(path: String, token: String): Any {
+        val response = request(path, token, kind = RequestKind.LEARNING)
         if (response is JSONObject) {
-            if (response.expiredStudySession()) {
-                throw StudyApiException(ApiProblem.SESSION_EXPIRED)
-            }
-            if (response.requiresPlatformLogin()) {
-                throw StudyApiException(ApiProblem.PLATFORM_LOGIN_REQUIRED)
-            }
+            response.checkLearningSession()
             if (!response.optBoolean("success", true)) {
                 throw StudyApiException(ApiProblem.REJECTED)
             }
@@ -480,25 +484,30 @@ internal class StudyApi(
         body: JSONObject? = null,
         post: Boolean = body != null,
     ): JSONObject {
-        val result = request(path, token, body, learning = true, post = post) as? JSONObject
+        val result = request(path, token, body, kind = RequestKind.LEARNING, post = post) as? JSONObject
             ?: throw StudyApiException(ApiProblem.INVALID_RESPONSE)
         if (result.expiredStudySession()) throw StudyApiException(ApiProblem.SESSION_EXPIRED)
         return result
     }
 
+    private enum class RequestKind { STANDARD, NATIVE, LEARNING, COURSE_START }
+
     private suspend fun request(
         path: String,
         token: String? = null,
         body: JSONObject? = null,
-        learning: Boolean = false,
+        kind: RequestKind = RequestKind.STANDARD,
         post: Boolean = body != null,
         fixedLengthBody: Boolean = false,
         method: String = if (post) "POST" else "GET",
-        nativeOperation: Boolean = false,
-        allowEmptyResponse: Boolean = nativeOperation,
+        allowEmptyResponse: Boolean = kind == RequestKind.NATIVE,
         responseCharLimit: Int = DEFAULT_RESPONSE_CHAR_LIMIT,
         onRequestBodySent: (() -> Unit)? = null,
     ): Any = withContext(Dispatchers.IO) {
+        val nativeOperation = kind == RequestKind.NATIVE
+        val courseStart = kind == RequestKind.COURSE_START
+        val learning = kind == RequestKind.LEARNING || courseStart
+        var sentCourseStart = false
         try {
             val connection = openConnection(URI.create(apiBase + path).toURL())
             try {
@@ -520,7 +529,10 @@ internal class StudyApi(
                     connection.doOutput = true
                     // One-time operations must not be automatically replayed.
                     if (fixedLengthBody) connection.setFixedLengthStreamingMode(bytes.size)
-                    connection.outputStream.use { it.write(bytes) }
+                    connection.outputStream.use {
+                        it.write(bytes)
+                        sentCourseStart = courseStart
+                    }
                     onRequestBodySent?.invoke()
                 }
 
@@ -531,6 +543,7 @@ internal class StudyApi(
                     ) connection.errorStream?.readError() else null
                     val problem = when {
                         status == 429 -> ApiProblem.RATE_LIMITED
+                        courseStart && status >= 500 -> ApiProblem.COURSE_TASK_UNCONFIRMED
                         status >= 500 -> ApiProblem.SERVER
                         token != null && !learning && status == 401 && (!nativeOperation || body == null) ->
                             ApiProblem.SESSION_EXPIRED
@@ -538,6 +551,10 @@ internal class StudyApi(
                             ApiProblem.SESSION_EXPIRED
                         learning && (status == 401 || rejection?.requiresPlatformLogin() == true) ->
                             ApiProblem.PLATFORM_LOGIN_REQUIRED
+                        courseStart && (status == 402 || rejection?.reportsInsufficientPoints() == true) ->
+                            throw insufficientPoints(rejection, status)
+                        courseStart && status == 409 -> ApiProblem.COURSE_TASK_ACTIVE
+                        courseStart && (status == 400 || status == 422) -> ApiProblem.COURSE_TASK_INVALID
                         learning && status == 403 -> ApiProblem.LEARNING_ACCESS
                         !nativeOperation && body != null && status in listOf(400, 401, 422) ->
                             ApiProblem.INVALID_CREDENTIALS
@@ -556,6 +573,7 @@ internal class StudyApi(
         } catch (_: JSONException) {
             throw StudyApiException(ApiProblem.INVALID_RESPONSE)
         } catch (_: IOException) {
+            if (sentCourseStart) throw StudyApiException(ApiProblem.COURSE_TASK_UNCONFIRMED)
             val available = try {
                 networkAvailable?.invoke()
             } catch (_: SecurityException) {
@@ -623,6 +641,37 @@ private fun JSONObject.rejectedPlatformLogin(): Boolean =
 
 private fun JSONObject.confirmedPlatformLogin(): Boolean =
     optBoolean("success") || optBoolean("logged_in") || opt("status") == true
+
+private fun JSONObject.checkLearningSession() {
+    if (expiredStudySession()) throw StudyApiException(ApiProblem.SESSION_EXPIRED)
+    if (requiresPlatformLogin()) throw StudyApiException(ApiProblem.PLATFORM_LOGIN_REQUIRED)
+}
+
+private fun JSONObject.reportsInsufficientPoints(): Boolean =
+    errorCode() in setOf("INSUFFICIENT_POINTS", "INSUFFICIENT_BALANCE") ||
+        errorMessage()?.let { insufficientBalance.containsMatchIn(it) } == true
+
+private val insufficientBalance = Regex("""^(?:[Rr]\s*点\s*)?余额不足""")
+
+// The task service embeds these amounts in detail. Only display validated numbers from it.
+private val pointsAmounts = Regex(
+    """当前(?:余额)?\s*(\d{1,12}(?:\.\d{1,6})?)\s*(?:[Rr]\s*点)?\s*[,，]\s*""" +
+        """至少需要\s*(\d{1,12}(?:\.\d{1,6})?)\s*(?:[Rr]\s*点)?\s*(?=[）)。！!]|$)""",
+)
+
+private fun insufficientPoints(response: JSONObject?, status: Int? = null): StudyApiException {
+    val problem = ApiProblem.INSUFFICIENT_POINTS
+    val amounts = pointsAmounts.find(response?.errorMessage().orEmpty().take(256))
+        ?: return StudyApiException(problem, status)
+    val balance = amounts.groupValues[1].toBigDecimal()
+    val minimum = amounts.groupValues[2].toBigDecimal()
+    if (balance >= minimum) return StudyApiException(problem, status)
+    val scale = maxOf(2, balance.scale(), minimum.scale())
+    fun BigDecimal.points() = setScale(scale).toPlainString()
+    val message = "R 点余额不足。当前 ${balance.points()} R 点，至少需要 ${minimum.points()} R 点，" +
+        "还差 ${(minimum - balance).points()} R 点。"
+    return StudyApiException(problem, status, message)
+}
 
 private fun JSONObject.requiresPlatformLogin(): Boolean =
     !optBoolean("logged_in", true) ||

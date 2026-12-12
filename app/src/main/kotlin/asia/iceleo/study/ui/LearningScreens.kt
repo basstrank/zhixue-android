@@ -184,24 +184,24 @@ internal fun CourseDetailScreen(
     attendanceSubmission: AttendanceSubmission? = null,
     openAttendance: ((AttendanceEntry) -> Unit)? = null,
 ) {
-    Column(Modifier.fillMaxSize()) {
-        if (taskControls != null) {
-            Column(Modifier.padding(horizontal = 20.dp, vertical = 8.dp)) { taskControls() }
-        }
-        LearningList(
-            title = if (attendance) "签到活动" else "课程内容",
-            loadState = content,
-            refresh = refresh,
-            header = { OutlinedCard(Modifier.fillMaxWidth()) { CourseSummary(course) } },
-        ) {
-            if (attendanceSubmission != null) item { AttendanceFeedback(attendanceSubmission) }
-            when (val value = (content as? LoadState.Ready)?.value) {
-                is CourseContent.Attendance -> attendanceItems(
-                    value.entries.sortedBy { it.target == null }, "这门课暂无签到活动", openAttendance, attendanceSubmission,
-                )
-                is CourseContent.Lessons -> lessonItems(value.entries)
-                null -> loadStatus(content, refresh)
+    LearningList(
+        title = if (attendance) "签到活动" else "课程内容",
+        loadState = content,
+        refresh = refresh,
+        header = {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                OutlinedCard(Modifier.fillMaxWidth()) { CourseSummary(course) }
+                taskControls?.invoke()
             }
+        },
+    ) {
+        if (attendanceSubmission != null) item { AttendanceFeedback(attendanceSubmission) }
+        when (val value = (content as? LoadState.Ready)?.value) {
+            is CourseContent.Attendance -> attendanceItems(
+                value.entries.sortedBy { it.target == null }, "这门课暂无签到活动", openAttendance, attendanceSubmission,
+            )
+            is CourseContent.Lessons -> lessonItems(value.entries)
+            null -> loadStatus(content, refresh)
         }
     }
 }
@@ -212,11 +212,15 @@ internal fun CourseTaskHistoryScreen(
     tasks: LoadState<List<DashboardTask>>,
     refresh: () -> Unit,
     open: (String) -> Unit,
+    confirmMissing: (() -> Unit)? = null,
 ) {
     LearningList(title, tasks, refresh) {
         if (tasks is LoadState.Ready) {
             if (tasks.value.isEmpty()) item { Text("暂无任务记录") }
             items(tasks.value) { task -> DashboardTaskCard(task) { task.id?.let(open) } }
+            if (confirmMissing != null) {
+                item { OutlinedButton(onClick = confirmMissing) { Text("已核对，本次任务未创建，返回课程") } }
+            }
         } else {
             loadStatus(tasks, refresh)
         }

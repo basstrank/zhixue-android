@@ -1,5 +1,14 @@
 package asia.iceleo.study.ui
 
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.ViewModelStore
 import androidx.lifecycle.ViewModelStoreOwner
@@ -21,11 +30,14 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.After
 import org.junit.Assert.*
+import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 
 @RunWith(AndroidJUnit4::class)
 class StudyViewModelRegressionTest {
+    @get:Rule val compose = createComposeRule()
+
     private val owner = object : ViewModelStoreOwner { override val viewModelStore = ViewModelStore() }
     private val platform = LearningPlatform.CHAOXING
     private val course = CourseEntry("旧课程", "81_104_207")
@@ -81,6 +93,69 @@ class StudyViewModelRegressionTest {
     @After fun finish() {
         cache.allowClear?.complete(Unit)
         main { owner.viewModelStore.clear() }
+    }
+
+    private fun openChaoxingCourse(createTask: () -> Pair<Int, String>) {
+        start { path ->
+            when (path) {
+                "/chaoxing/courses" -> 200 to """{"courses":[{"id":"81_104_207","name":"测试课程"}]}"""
+                "/course/chapters/81_104_207" -> 200 to """{"chapters":[]}"""
+                "/chaoxing/login" -> 200 to """{"logged_in":true}"""
+                "/course/start" -> createTask()
+                "/points/ledger", "/points/orders" -> 200 to """{"items":[]}"""
+                "/course/tasks", "/chaoxing/task-list", "/course/zhihuishu/tasks", "/icve/tasks" -> 200 to "[]"
+                else -> error(path)
+            }
+        }
+        compose.setContent { ZhixueTheme { StudyApp(StudyAppearance.SYSTEM, {}, model) } }
+        compose.waitUntil(5_000) { compose.onAllNodesWithText("学习服务").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithText("学习服务").performClick()
+        compose.onAllNodesWithText("课程与章节")[0].performClick()
+        compose.onNodeWithText("测试课程").performClick()
+    }
+
+    @Test fun courseStartShowsTheShortfallAndRequiresReviewAfterALostReceipt() {
+        val starts = AtomicInteger()
+        openChaoxingCourse {
+            if (starts.incrementAndGet() == 1) {
+                402 to """{"detail":"r点余额不足（当前 1.60，至少需要 2）。"}"""
+            } else 503 to "{}"
+        }
+        val startButton = compose.onNodeWithText("开始学习任务")
+        startButton.performScrollTo().performClick()
+        compose.onNodeWithText("还差 0.40 R 点", substring = true).performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText("打开 R 点钱包").performScrollTo().performClick()
+        compose.onNodeWithText("充值与兑换").assertIsDisplayed()
+        compose.onNodeWithContentDescription("返回").performClick()
+        compose.onNodeWithText("还差 0.40 R 点", substring = true).assertDoesNotExist()
+        assertEquals(1, starts.get())
+
+        startButton.performScrollTo().performClick()
+        startButton.assertIsNotEnabled()
+        main { model.startCourseTask(CourseTaskKey(LearningPage.CHAOXING_COURSES, "81_104_207"), CourseTaskOptions()) }
+        compose.onNodeWithText("查看任务记录").performScrollTo().performClick()
+        compose.onNodeWithText("暂无任务记录").assertIsDisplayed()
+        compose.onNodeWithText("已核对，本次任务未创建，返回课程").performClick()
+        startButton.performScrollTo().assertIsEnabled()
+        assertEquals(2, starts.get())
+    }
+
+    @Test fun expiredCourseStartClearsTheCatalogAndReturnsAfterLoginWithoutResubmitting() {
+        val starts = AtomicInteger()
+        openChaoxingCourse {
+            starts.incrementAndGet()
+            401 to """{"detail":"请先登录学习通"}"""
+        }
+        compose.onNodeWithText("开始学习任务").performScrollTo().performClick()
+        compose.onNodeWithText("学习通登录").assertIsDisplayed()
+        compose.runOnIdle {
+            assertNull(cache.cached)
+            model.signInPlatform(platform, "fixture", "fixture")
+        }
+        compose.waitUntil(5_000) { compose.onAllNodesWithText("开始学习任务").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithText("开始学习任务").performScrollTo().assertIsEnabled()
+        compose.onNodeWithText(ApiProblem.PLATFORM_LOGIN_REQUIRED.message).assertDoesNotExist()
+        assertEquals(1, starts.get())
     }
 
     @Test fun attendanceConfirmationSurvivesAnInFlightRefresh() = runBlocking {

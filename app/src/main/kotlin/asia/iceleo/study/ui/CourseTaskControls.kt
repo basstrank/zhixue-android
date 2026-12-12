@@ -19,6 +19,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -37,7 +38,8 @@ internal fun CourseTaskControls(
     receipt: LoadState<String>,
     start: (CourseTaskOptions) -> Unit,
     openTask: (String) -> Unit,
-    onPlatformExpired: () -> Unit,
+    openTasks: () -> Unit,
+    openWallet: () -> Unit,
 ) {
     val context = LocalContext.current
     val preferences = remember(context, platform) {
@@ -52,10 +54,10 @@ internal fun CourseTaskControls(
     var emailNotify by remember(preferences) { mutableStateOf(preferences.getBoolean("email-notify", true)) }
     val busy = receipt == LoadState.Loading
     val failed = receipt as? LoadState.Failed
-    val unconfirmed = failed?.problem in setOf(ApiProblem.NETWORK, ApiProblem.SERVER, ApiProblem.INVALID_RESPONSE)
-    var openOnSuccess by remember(platform, courseId) { mutableStateOf(false) }
+    val unconfirmed = failed?.problem == ApiProblem.COURSE_TASK_UNCONFIRMED
+    var openOnSuccess by rememberSaveable(platform, courseId) { mutableStateOf(false) }
     val scopeSummary = when (platform) {
-        LearningPlatform.CHAOXING -> "任务处理视频和文档，章节测验请在学习通完成。"
+        LearningPlatform.CHAOXING -> "任务处理视频和文档，可能消耗 R 点。章节测验请在学习通完成。"
         LearningPlatform.ZHIHUISHU -> "学习范围为课程视频。任务可能消耗 R 点。"
         LearningPlatform.ICVE -> "学习范围为视频、文档和图片。任务可能消耗 R 点。"
     }
@@ -66,10 +68,7 @@ internal fun CourseTaskControls(
                 openOnSuccess = false
                 openTask(receipt.value)
             }
-            is LoadState.Failed -> {
-                openOnSuccess = false
-                if (receipt.problem == ApiProblem.PLATFORM_LOGIN_REQUIRED) onPlatformExpired()
-            }
+            is LoadState.Failed, LoadState.Idle -> openOnSuccess = false
             else -> Unit
         }
     }
@@ -108,7 +107,16 @@ internal fun CourseTaskControls(
             if (receipt is LoadState.Ready) {
                 OutlinedButton(onClick = { openTask(receipt.value) }) { Text("查看已创建的任务") }
             }
-            failed?.let { Text(it.message, color = MaterialTheme.colorScheme.error) }
+            if (failed != null) {
+                Text(failed.message, color = MaterialTheme.colorScheme.error)
+                when (failed.problem) {
+                    ApiProblem.INSUFFICIENT_POINTS ->
+                        OutlinedButton(onClick = openWallet) { Text("打开 R 点钱包") }
+                    ApiProblem.COURSE_TASK_UNCONFIRMED, ApiProblem.COURSE_TASK_ACTIVE ->
+                        OutlinedButton(onClick = openTasks) { Text("查看任务记录") }
+                    else -> Unit
+                }
+            }
         }
     }
 }
