@@ -44,7 +44,7 @@ try {
 
     Push-Location -LiteralPath $projectRoot
     try {
-        & $gradle --console=plain --no-daemon --max-workers 4 :app:assembleDebug :app:testDebugUnitTest :app:lintDebug
+        & $gradle --console=plain --no-daemon --max-workers 4 :app:assembleDebug testDebugUnitTest lintDebug
         if ($LASTEXITCODE -ne 0) { throw "Android build failed with exit code $LASTEXITCODE." }
     } finally {
         Pop-Location

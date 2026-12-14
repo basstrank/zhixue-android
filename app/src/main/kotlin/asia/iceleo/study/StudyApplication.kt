@@ -1,0 +1,56 @@
+package asia.iceleo.study
+
+import android.app.Application
+import android.content.Context
+import android.net.ConnectivityManager
+import androidx.room.Room
+import asia.iceleo.study.data.CourseTaskRepository
+import asia.iceleo.study.data.EncryptedOfflineCourseCache
+import asia.iceleo.study.data.EncryptedStudySessionStore
+import asia.iceleo.study.data.OfflineCourseCache
+import asia.iceleo.study.data.StudyApi
+import asia.iceleo.study.data.StudySessionStore
+import asia.iceleo.study.database.RoomReceiptStore
+import asia.iceleo.study.database.StudyDatabase
+import asia.iceleo.study.database.StudyDatabaseMigrations
+import dagger.Module
+import dagger.Provides
+import dagger.hilt.InstallIn
+import dagger.hilt.android.HiltAndroidApp
+import dagger.hilt.android.qualifiers.ApplicationContext
+import dagger.hilt.components.SingletonComponent
+import javax.inject.Singleton
+
+@HiltAndroidApp
+class StudyApplication : Application()
+
+@Module
+@InstallIn(SingletonComponent::class)
+internal object StudyModule {
+    @Provides
+    @Singleton
+    fun api(@ApplicationContext context: Context): StudyApi {
+        val network = context.getSystemService(ConnectivityManager::class.java)
+        return StudyApi(networkAvailable = network?.let { manager -> { manager.activeNetwork != null } })
+    }
+
+    @Provides
+    @Singleton
+    fun sessionStore(@ApplicationContext context: Context): StudySessionStore = EncryptedStudySessionStore(context)
+
+    @Provides
+    @Singleton
+    fun courses(@ApplicationContext context: Context): OfflineCourseCache = EncryptedOfflineCourseCache(context)
+
+    @Provides
+    @Singleton
+    fun database(@ApplicationContext context: Context): StudyDatabase =
+        Room.databaseBuilder(context, StudyDatabase::class.java, "study.db")
+            .addMigrations(*StudyDatabaseMigrations)
+            .build()
+
+    @Provides
+    @Singleton
+    fun tasks(api: StudyApi, database: StudyDatabase) =
+        CourseTaskRepository(api, RoomReceiptStore(database.receipts()))
+}

@@ -2,21 +2,21 @@ package asia.iceleo.study.ui
 
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Lock
+import androidx.compose.material.icons.outlined.MailOutline
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
@@ -31,7 +31,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.painterResource
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -63,32 +62,31 @@ internal fun SignInScreen(
         }
     }
 
-    Box(modifier.fillMaxSize().imePadding(), contentAlignment = Alignment.TopCenter) {
+    ScrollPage(modifier.imePadding()) {
+        StudyHero {
+            Column(
+                Modifier.fillMaxWidth().padding(24.dp),
+                verticalArrangement = Arrangement.spacedBy(16.dp),
+            ) {
+                Image(
+                    painter = painterResource(R.drawable.ic_study),
+                    contentDescription = null,
+                    modifier = Modifier.size(48.dp),
+                )
+                PageTitle("登录知学")
+            }
+        }
         Column(
-            modifier = Modifier
-                .widthIn(max = 460.dp)
-                .fillMaxWidth()
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = 28.dp, vertical = 30.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp),
+            Modifier.fillMaxWidth().padding(top = 6.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
-            Image(
-                painter = painterResource(R.drawable.ic_study),
-                contentDescription = null,
-                modifier = Modifier.size(54.dp),
-            )
-            Text("登录知学", style = MaterialTheme.typography.headlineLarge, fontWeight = FontWeight.Bold)
-            Text(
-                "使用现有知学账号进入工作台。",
-                style = MaterialTheme.typography.bodyLarge,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-
             OutlinedTextField(
                 modifier = Modifier.fillMaxWidth(),
                 value = email,
                 onValueChange = { email = it },
                 label = { Text("邮箱") },
+                leadingIcon = { Icon(Icons.Outlined.MailOutline, contentDescription = null) },
+                shape = MaterialTheme.shapes.small,
                 singleLine = true,
                 enabled = !state.busy,
                 isError = emailError != null,
@@ -103,6 +101,8 @@ internal fun SignInScreen(
                 value = password,
                 onValueChange = { password = it },
                 label = { Text("密码") },
+                leadingIcon = { Icon(Icons.Outlined.Lock, contentDescription = null) },
+                shape = MaterialTheme.shapes.small,
                 singleLine = true,
                 enabled = !state.busy,
                 isError = passwordError,
@@ -124,7 +124,8 @@ internal fun SignInScreen(
             Button(
                 onClick = submit,
                 enabled = !state.busy,
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp),
+                shape = MaterialTheme.shapes.medium,
             ) {
                 if (state.busy) {
                     CircularProgressIndicator(
@@ -141,7 +142,13 @@ internal fun SignInScreen(
                 TextButton(onClick = { openPage(StudyPage.REGISTER) }, enabled = !state.busy) { Text("创建账号") }
                 TextButton(onClick = { openPage(StudyPage.RECOVER_PASSWORD) }, enabled = !state.busy) { Text("找回密码") }
             }
-            TextButton(onClick = { openPage(StudyPage.PRIVACY) }, enabled = !state.busy) { Text("隐私与权限") }
+            TextButton(
+                onClick = { openPage(StudyPage.PRIVACY) },
+                enabled = !state.busy,
+                modifier = Modifier.align(Alignment.CenterHorizontally),
+            ) {
+                Text("隐私与权限", color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
         }
     }
 }

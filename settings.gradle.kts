@@ -15,4 +15,15 @@ dependencyResolutionManagement {
 }
 
 rootProject.name = "Zhixue"
-include(":app")
+include(
+    ":app",
+    ":core:data",
+    ":core:database",
+    ":core:designsystem",
+    ":core:ui",
+    ":feature:account",
+    ":feature:home",
+    ":feature:learning",
+    ":feature:task",
+    ":feature:wallet",
+)

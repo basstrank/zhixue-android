@@ -226,7 +226,10 @@ class StudyViewModelRegressionTest {
                 model.startCourseTask(key, CourseTaskOptions())
                 model.loadCourseDetail(page, "84_105_222")
             }
-            awaitState { it.learning.detail?.courseKey == "84_105_222" && it.learning.detail.content is LoadState.Ready }
+            awaitState {
+                val detail = it.learning.detail
+                detail?.courseKey == "84_105_222" && detail.content is LoadState.Ready
+            }
             releaseReceipt.countDown()
             awaitState { it.courseTaskReceipts[key] == LoadState.Ready("fixture-task") }
             assertEquals(1, writes.get())

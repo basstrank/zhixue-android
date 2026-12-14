@@ -22,6 +22,6 @@ jobs:
       - name: Install Android SDK 35
         run: sdkmanager "platforms;android-35" "build-tools;35.0.0"
       - name: Build and test
-        run: bash ./gradlew --no-daemon :app:assembleDebug :app:assembleDebugAndroidTest :app:testDebugUnitTest :app:lintDebug
+        run: bash ./gradlew --no-daemon :app:assembleDebug :app:assembleDebugAndroidTest testDebugUnitTest lintDebug
       - name: Build release APK and AAB
         run: bash ./gradlew --no-daemon :app:assembleRelease :app:bundleRelease

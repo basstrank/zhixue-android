@@ -6,15 +6,21 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.setValue
 import androidx.core.view.WindowCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewmodel.compose.viewModel
+import asia.iceleo.study.ui.AppearanceViewModel
 import asia.iceleo.study.ui.LocalStudyDarkTheme
 import asia.iceleo.study.ui.StudyApp
-import asia.iceleo.study.ui.StudyAppearance
 import asia.iceleo.study.ui.VaultPasswordClipboard
 import asia.iceleo.study.ui.ZhixueTheme
+import asia.iceleo.study.ui.update.AppUpdate
+import asia.iceleo.study.ui.update.UpdateViewModel
+import dagger.hilt.android.AndroidEntryPoint
 
+@AndroidEntryPoint
 class MainActivity : ComponentActivity() {
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
@@ -24,10 +30,14 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        val preferences = getSharedPreferences("settings", MODE_PRIVATE)
-        var appearance by mutableStateOf(StudyAppearance.fromPreference(preferences.getString("appearance", null)))
         setContent {
+            val settings: AppearanceViewModel = viewModel()
+            val appearance by settings.appearance.collectAsStateWithLifecycle()
             ZhixueTheme(appearance) {
+                val updates: UpdateViewModel = viewModel()
+                // Cold start, returning to the foreground and signing in all funnel through check();
+                // the stored interval and snooze window decide whether a request is actually made.
+                LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { updates.check() }
                 val dark = LocalStudyDarkTheme.current
                 SideEffect {
                     WindowCompat.getInsetsController(window, window.decorView).apply {
@@ -37,11 +47,11 @@ class MainActivity : ComponentActivity() {
                 }
                 StudyApp(
                     appearance = appearance,
-                    changeAppearance = { choice ->
-                        appearance = choice
-                        preferences.edit().putString("appearance", choice.name).apply()
-                    },
+                    changeAppearance = settings::select,
+                    checkForUpdate = { updates.check(manual = true) },
+                    onSignedIn = { updates.check() },
                 )
+                AppUpdate(updates, this)
             }
         }
     }

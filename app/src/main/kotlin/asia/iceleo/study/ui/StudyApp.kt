@@ -2,6 +2,11 @@ package asia.iceleo.study.ui
 
 import android.net.Uri
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
@@ -18,8 +23,10 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -28,7 +35,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -41,26 +47,19 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
-import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavGraph.Companion.findStartDestination
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
-import asia.iceleo.study.data.AccountSettingsApi
 import asia.iceleo.study.data.ApiProblem
-import asia.iceleo.study.data.DashboardTask
-import asia.iceleo.study.data.DashboardTaskLog
 import asia.iceleo.study.data.DashboardTaskSource
 import asia.iceleo.study.data.LearningPage
 import asia.iceleo.study.data.LearningPlatform
 import asia.iceleo.study.data.StudyPage
-import asia.iceleo.study.data.StudyApiException
 import asia.iceleo.study.data.readerKey
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 private const val ANNOUNCEMENTS = "announcements"
@@ -86,7 +85,9 @@ private enum class MainTab(val route: String, val label: String, val icon: Image
 internal fun StudyApp(
     appearance: StudyAppearance,
     changeAppearance: (StudyAppearance) -> Unit,
-    model: StudyViewModel = viewModel(factory = StudyViewModel.Factory),
+    model: StudyViewModel = viewModel(),
+    checkForUpdate: (() -> Unit)? = null,
+    onSignedIn: () -> Unit = {},
 ) {
     val state by model.state.collectAsStateWithLifecycle()
     val snackbar = remember { SnackbarHostState() }
@@ -142,10 +143,29 @@ internal fun StudyApp(
             }
         }
         is SessionState.SignedIn -> {
+            LaunchedEffect(current.session) { onSignedIn() }
             LaunchedEffect(current.session, current.sessionSaved) {
-                if (!current.sessionSaved) snackbar.showSnackbar("无法保存登录，下次打开 App 需要重新登录。")
+                if (!current.sessionSaved) {
+                    val result = snackbar.showSnackbar(
+                        message = "无法保存登录，下次打开 App 需要重新登录。",
+                        actionLabel = "重试",
+                        withDismissAction = true,
+                        duration = SnackbarDuration.Long,
+                    )
+                    if (result == SnackbarResult.ActionPerformed) model.retrySessionSave()
+                }
             }
-            SignedInApp(current, model, snackbar, appearance, changeAppearance)
+            LaunchedEffect(current.session, current.receiptsError) {
+                val error = current.receiptsError ?: return@LaunchedEffect
+                val result = snackbar.showSnackbar(
+                    message = error,
+                    actionLabel = "重试",
+                    withDismissAction = true,
+                    duration = SnackbarDuration.Long,
+                )
+                if (result == SnackbarResult.ActionPerformed) model.retryCourseTaskReceipts()
+            }
+            SignedInApp(current, model, snackbar, appearance, changeAppearance, checkForUpdate)
         }
     }
 }
@@ -158,6 +178,7 @@ internal fun SignedInApp(
     snackbar: SnackbarHostState,
     appearance: StudyAppearance,
     changeAppearance: (StudyAppearance) -> Unit,
+    checkForUpdate: (() -> Unit)? = null,
 ) {
     val nav = rememberNavController()
     val scope = rememberCoroutineScope()
@@ -243,6 +264,7 @@ internal fun SignedInApp(
         }
     }
 
+    val tabRoutes = remember { MainTab.entries.map { it.route }.toSet() }
     Scaffold(
         topBar = {
             TopAppBar(
@@ -293,6 +315,26 @@ internal fun SignedInApp(
             navController = nav,
             startDestination = MainTab.DASHBOARD.route,
             modifier = Modifier.padding(padding),
+            enterTransition = {
+                if (targetState.destination.route in tabRoutes) {
+                    fadeIn(tween(240))
+                } else {
+                    fadeIn(tween(240)) + slideInHorizontally(tween(280)) { it / 8 }
+                }
+            },
+            exitTransition = {
+                if (targetState.destination.route in tabRoutes) {
+                    fadeOut(tween(160))
+                } else {
+                    fadeOut(tween(180)) + slideOutHorizontally(tween(280)) { -it / 16 }
+                }
+            },
+            popEnterTransition = {
+                fadeIn(tween(220)) + slideInHorizontally(tween(280)) { -it / 10 }
+            },
+            popExitTransition = {
+                fadeOut(tween(180)) + slideOutHorizontally(tween(260)) { it / 8 }
+            },
         ) {
             composable(MainTab.DASHBOARD.route) {
                 LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { model.loadDashboardTasks() }
@@ -338,90 +380,20 @@ internal fun SignedInApp(
                     it.name == destination.arguments?.getString("source")
                 } ?: return@composable
                 val taskId = destination.arguments?.getString("id") ?: return@composable
-                val lifecycle = LocalLifecycleOwner.current.lifecycle
-                var liveStatus by remember(source, taskId) { mutableStateOf<DashboardTask?>(null) }
-                var statusMessages by remember(source, taskId) { mutableStateOf(emptyList<DashboardTaskLog>()) }
-                var statusError by remember(source, taskId) { mutableStateOf<LoadState.Failed?>(null) }
-                var refreshVersion by remember(source, taskId) { mutableIntStateOf(0) }
-                val stop = latestState.courseTaskStop?.takeIf {
-                    source == DashboardTaskSource.CHAOXING && it.taskId == taskId
-                }?.result ?: LoadState.Idle
-                LaunchedEffect(stop) {
-                    if (stop is LoadState.Ready || stop is LoadState.Failed) refreshVersion++
-                }
-                LaunchedEffect(source, taskId) {
-                    if (latestState.dashboardTasks[source] == null) model.loadDashboardTasks()
-                    model.loadTaskLogs(source, taskId)
-                }
-                if (source.statusPath != null) {
-                    LaunchedEffect(lifecycle, source, taskId, latestState.session, refreshVersion) {
-                        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
-                            var missingStatusCount = 0
-                            while (true) {
-                                try {
-                                    val status = model.api.courseTaskStatus(latestState.session.accessToken, source, taskId)
-                                    liveStatus = status
-                                    missingStatusCount = 0
-                                    if (source == DashboardTaskSource.ZHIHUISHU) {
-                                        val message = status.statusMessage
-                                        if (message != null && message != statusMessages.lastOrNull()?.message) {
-                                            val entry = DashboardTaskLog(status.updatedAt, null, message)
-                                            statusMessages = (statusMessages + entry).takeLast(50)
-                                        }
-                                    }
-                                    statusError = null
-                                } catch (error: StudyApiException) {
-                                    if (error.problem == ApiProblem.SESSION_EXPIRED) {
-                                        model.signOut(error.problem.message)
-                                        break
-                                    }
-                                    if (error.problem == ApiProblem.REJECTED && error.httpStatus == 404) {
-                                        missingStatusCount++
-                                        val canRetry = source == DashboardTaskSource.CHAOXING && missingStatusCount < 3
-                                        statusError = LoadState.Failed(
-                                            if (canRetry) "任务状态暂未同步，正在重试。" else "服务器暂未找到此任务的状态，可手动刷新。",
-                                            error.problem,
-                                        )
-                                        if (!canRetry) break
-                                    } else {
-                                        missingStatusCount = 0
-                                        statusError = LoadState.Failed(error.problem.message, error.problem)
-                                        if (error.problem in setOf(ApiProblem.RATE_LIMITED, ApiProblem.PLATFORM_LOGIN_REQUIRED)) break
-                                    }
-                                }
-                                val terminal = liveStatus?.status?.terminal == true
-                                model.loadTaskLogs(source, taskId, more = true, afterCurrent = terminal)
-                                if (terminal) break
-                                delay(5_000)
-                            }
-                        }
-                    }
-                }
-                val listedTasks = latestState.dashboardTasks[source]
-                val listedTask = (listedTasks as? LoadState.Ready)?.value?.firstOrNull { it.id == taskId }
-                val tasks = liveStatus?.let { current ->
-                    val title = if (current.title == source.title) listedTask?.title ?: current.title else current.title
-                    LoadState.Ready(listOf(current.copy(title = title)))
-                } ?: listedTasks?.takeUnless { it == LoadState.Idle }
-                    ?: statusError ?: LoadState.Idle
-                DashboardTaskDetailScreen(
+                DashboardTaskDetailRoute(
                     source = source,
                     taskId = taskId,
-                    tasks = tasks,
-                    logs = latestState.taskLogs?.takeIf { it.matches(source, taskId) },
-                    refreshTask = {
-                        if (source.statusPath != null) refreshVersion++ else model.loadDashboardTasks()
+                    session = latestState.session,
+                    api = model.api,
+                    listedTasks = latestState.dashboardTasks[source],
+                    logs = latestState.taskLogs,
+                    stop = latestState.courseTaskStop,
+                    refreshTasks = model::loadDashboardTasks,
+                    loadLogs = { logSource, logTaskId, more, afterCurrent ->
+                        model.loadTaskLogs(logSource, logTaskId, more = more, afterCurrent = afterCurrent)
                     },
-                    refreshLogs = { model.loadTaskLogs(source, taskId, more = true) },
-                    statusMessages = statusMessages,
-                    statusWarning = statusError?.message,
-                    stopTask = if (source == DashboardTaskSource.CHAOXING) {
-                        { model.stopChaoxingTask(taskId) }
-                    } else null,
-                    stopState = stop,
-                    anotherStopInProgress = latestState.courseTaskStop?.let {
-                        it.taskId != taskId && it.result == LoadState.Loading
-                    } == true,
+                    stopTask = model::stopChaoxingTask,
+                    onSessionExpired = model::expireSession,
                 )
             }
             composable(MainTab.SERVICES.route) { ServicesScreen(openPage) }
@@ -432,6 +404,7 @@ internal fun SignedInApp(
                     signOut = { model.signOut() },
                     appearance = latestAppearance,
                     changeAppearance = { latestAppearanceChange(it) },
+                    checkForUpdate = checkForUpdate,
                 )
             }
             composable(ANNOUNCEMENTS) {
@@ -453,6 +426,7 @@ internal fun SignedInApp(
                 AnnouncementReader(latestState.announcements, title, date) { model.loadAnnouncements(force = true) }
             }
             composable(WALLET) {
+                val session = latestState.session
                 val refresh = {
                     model.refreshBalance(force = true)
                     model.refreshWallet()
@@ -466,12 +440,10 @@ internal fun SignedInApp(
                         model.clearRedemptionResult()
                         nav.navigate(RECHARGE) { launchSingleTop = true }
                     },
-                    lookupOrder = { number ->
-                        model.api.rechargeOrders(latestState.session.accessToken).firstOrNull { it.number == number }
-                    },
+                    lookupOrder = { number -> model.lookupOrder(number) },
                     retryLedger = { model.refreshWalletLedger() },
                     retryOrders = { model.refreshWalletOrders() },
-                    onSessionExpired = { model.signOut("登录已过期，请重新登录。") },
+                    onSessionExpired = { model.expireSession(session) },
                 )
             }
             composable(RECHARGE) {
@@ -494,6 +466,7 @@ internal fun SignedInApp(
                 val name = destination.arguments?.getString("platform")
                 val platform = LearningPlatform.entries.firstOrNull { it.name == name }
                     ?: return@composable
+                val session = latestState.session
                 val login = latestState.learning.loginFor(platform)
                 BackHandler(onBack = closePlatformLogin)
                 DisposableEffect(destination) {
@@ -517,8 +490,8 @@ internal fun SignedInApp(
                     signIn = { username, password -> model.signInPlatform(platform, username, password) },
                     startQrLogin = { model.startQrLogin(platform) },
                     resetLogin = model::resetPlatformLogin,
-                    loadVault = AccountSettingsApi(model.api, latestState.session.accessToken)::vaultItems,
-                    onSessionExpired = { model.signOut(ApiProblem.SESSION_EXPIRED.message) },
+                    loadVault = { model.vaultItems(session) },
+                    onSessionExpired = { model.expireSession(session) },
                 )
             }
             composable(COURSE_DETAIL_ROUTE) { destination ->
@@ -566,6 +539,7 @@ internal fun SignedInApp(
                             CourseDetailScreen(
                                 course, content, attendance = true, refresh = refresh,
                                 attendanceSubmission = submission, openAttendance = openAttendance,
+                                reconcileSubmission = model::dismissAttendanceSubmission,
                             )
                         }
                     } else {
@@ -592,7 +566,7 @@ internal fun SignedInApp(
                 val page = StudyPage.entries.firstOrNull { it.name == pageName }
                     ?: return@composable
                 val signedIn = latestState
-                val sessionExpired = { model.signOut("登录已过期，请重新登录。") }
+                val sessionExpired = { model.expireSession(signedIn.session) }
                 when (page) {
                     StudyPage.ACCOUNT, StudyPage.VAULT -> AccountSettingsScreen(
                         page = page,
@@ -643,7 +617,25 @@ private fun LearningDestination(
     }
     val refresh = { model.loadLearningPage(page, force = true) }
     if (page == LearningPage.CHAOXING_ATTENDANCE) {
-        ChaoxingAttendanceWorkspace(state, model, openTasks ?: {}, openAccount)
+        ChaoxingAttendanceWorkspace(
+            state = state,
+            refresh = refresh,
+            pendingRefresh = { model.loadChaoxingPendingAttendance(force = true) },
+            loadChat = model::loadChaoxingChatAttendance,
+            submit = { target, username, password, proof ->
+                model.submitAttendance(
+                    page = LearningPage.CHAOXING_ATTENDANCE,
+                    courseKey = null,
+                    target = target,
+                    username = username,
+                    password = password,
+                    proof = proof,
+                )
+            },
+            openTasks = openTasks ?: {},
+            openAccount = openAccount,
+            reconcileSubmission = model::dismissAttendanceSubmission,
+        )
     } else {
         CoursesScreen(
             courses = state.catalog(page.platform),

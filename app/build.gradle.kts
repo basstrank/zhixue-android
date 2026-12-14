@@ -5,6 +5,8 @@ plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
     id("org.jetbrains.kotlin.plugin.compose")
+    id("com.google.devtools.ksp")
+    id("com.google.dagger.hilt.android")
 }
 
 val releaseProperties = Properties().apply {
@@ -20,6 +22,11 @@ val releaseSigningKeys = mapOf(
 val releaseSigningValues = releaseSigningKeys.mapValues { (environment, property) ->
     providers.environmentVariable(environment).orNull?.takeUnless(String::isBlank)
         ?: releaseProperties.getProperty(property)?.takeUnless(String::isBlank)
+}
+val updateSigningSha256 = (providers.environmentVariable("ZHIXUE_UPDATE_SIGNER_SHA256").orNull
+    ?: releaseProperties.getProperty("zhixue.update.signerSha256")).orEmpty().trim().lowercase()
+require(updateSigningSha256.isEmpty() || updateSigningSha256.matches(Regex("[0-9a-f]{64}"))) {
+    "ZHIXUE_UPDATE_SIGNER_SHA256 must be a SHA-256 certificate fingerprint in hexadecimal."
 }
 val missingReleaseSigningKeys = releaseSigningValues.filterValues { it == null }.keys
 
@@ -43,9 +50,10 @@ android {
         applicationId = "asia.iceleo.study"
         minSdk = 26
         targetSdk = 35
-        versionCode = 14
-        versionName = "0.1.13"
+        versionCode = 15
+        versionName = "0.2.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+        buildConfigField("String", "UPDATE_SIGNER_SHA256", "\"$updateSigningSha256\"")
     }
 
     signingConfigs {
@@ -86,8 +94,20 @@ kotlin {
 }
 
 dependencies {
+    implementation(project(":core:data"))
+    implementation(project(":core:database"))
+    implementation(project(":core:ui"))
+    implementation(project(":feature:account"))
+    implementation(project(":feature:home"))
+    implementation(project(":feature:learning"))
+    implementation(project(":feature:task"))
+    implementation(project(":feature:wallet"))
+    implementation("com.google.dagger:hilt-android:2.56.2")
+    ksp("com.google.dagger:hilt-compiler:2.56.2")
+    implementation("androidx.datastore:datastore-preferences:1.1.7")
     implementation(platform("androidx.compose:compose-bom:2025.04.01"))
     implementation("androidx.activity:activity-compose:1.10.1")
+    implementation("androidx.core:core-ktx:1.13.1")
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.material:material-icons-core:1.7.8")
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.7")
@@ -96,7 +116,6 @@ dependencies {
     implementation("androidx.navigation:navigation-compose:2.8.9")
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20250107")
-    testImplementation("com.squareup.okhttp3:mockwebserver:4.12.0")
     androidTestImplementation(platform("androidx.compose:compose-bom:2025.04.01"))
     androidTestImplementation("androidx.compose.ui:ui-test-junit4")
     androidTestImplementation("androidx.test.ext:junit:1.2.1")
