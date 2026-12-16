@@ -39,10 +39,13 @@ fun ChaoxingAttendanceWorkspace(
     submit: (AttendanceTarget, String, String, AttendanceProof) -> Boolean,
     openTasks: () -> Unit,
     openAccount: () -> Unit,
-    reconcileSubmission: () -> Unit = {},
+    reconcileSubmission: (AttendanceTarget) -> Unit = {},
 ) {
     val page = LearningPage.CHAOXING_ATTENDANCE
     val submission = state.attendanceSubmission?.takeIf { it.page == page }
+    val blocked: (AttendanceTarget) -> Boolean = { target -> state.blocksAttendance(target) }
+    val pendingTargets = state.unresolvedAttendanceTargets
+    val reconcile: (AttendanceTarget) -> Unit = { target -> reconcileSubmission(target) }
     var tab by rememberSaveable { mutableStateOf(AttendanceTab.MANUAL) }
 
     AttendancePrompt(submit = submit) { openAttendance ->
@@ -55,11 +58,11 @@ fun ChaoxingAttendanceWorkspace(
             when (tab) {
                 AttendanceTab.MANUAL -> ChaoxingAttendanceScreen(
                     state.chaoxingAttendance, refresh, state.chaoxingPendingAttendance, submission, openAttendance,
-                    reconcileSubmission,
+                    blocked, reconcile, pendingTargets,
                 )
                 AttendanceTab.PENDING -> AttendanceActivityScreen(
                     "课程与班级待签到", state.chaoxingPendingAttendance, pendingRefresh, submission, openAttendance,
-                    reconcileSubmission = reconcileSubmission,
+                    blocked = blocked, reconcile = reconcile, pendingTargets = pendingTargets,
                 )
                 AttendanceTab.CHAT -> {
                     if (state.chaoxingChatAttendance == LoadState.Idle) {
@@ -68,11 +71,11 @@ fun ChaoxingAttendanceWorkspace(
                     AttendanceActivityScreen(
                         "账号可见的群聊活动", state.chaoxingChatAttendance, loadChat,
                         submission?.takeIf { (it.target as? AttendanceTarget.Chaoxing)?.chat != null }, openAttendance,
-                        reconcileSubmission = reconcileSubmission,
+                        blocked = blocked, reconcile = reconcile, pendingTargets = pendingTargets,
                     )
                 }
                 AttendanceTab.MONITOR -> AttendanceActivityMonitor(
-                    state, pendingRefresh, submission, openAttendance, reconcileSubmission,
+                    state, pendingRefresh, submission, openAttendance, reconcile, blocked, pendingTargets,
                 )
                 AttendanceTab.HISTORY -> ChaoxingAttendanceHistoryScreen(state.chaoxingAttendance, refresh, openTasks)
                 AttendanceTab.ACCOUNT -> ScrollPage {
@@ -95,7 +98,9 @@ private fun AttendanceActivityMonitor(
     refresh: () -> Unit,
     submission: AttendanceSubmission?,
     openAttendance: (AttendanceEntry) -> Unit,
-    reconcileSubmission: (() -> Unit)?,
+    reconcile: (AttendanceTarget) -> Unit,
+    blocked: (AttendanceTarget) -> Boolean,
+    pendingTargets: Set<AttendanceTarget>,
 ) {
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     var monitoring by rememberSaveable { mutableStateOf(false) }
@@ -120,6 +125,8 @@ private fun AttendanceActivityMonitor(
                 Text("停留在此页时每 30 秒检查一次。发现的活动可由本人打开并确认签到。")
             }
         },
-        reconcileSubmission = reconcileSubmission,
+        reconcile = reconcile,
+        blocked = blocked,
+        pendingTargets = pendingTargets,
     )
 }

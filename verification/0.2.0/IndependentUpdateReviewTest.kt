@@ -1,6 +1,7 @@
 package asia.iceleo.study.ui
 
 import android.app.Application
+import androidx.core.content.pm.PackageInfoCompat
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import asia.iceleo.study.ui.update.UpdateViewModel
@@ -23,7 +24,12 @@ class IndependentUpdateReviewTest {
     private val app = ins.targetContext.applicationContext as Application
     private val hits = AtomicInteger(0)
     private val prefs = app.getSharedPreferences("app_update",0)
-    private val response = """{"update_available":true,"force":true,"policy":{"checkIntervalHours":24},"latest":{"versionName":"fixture","versionCode":16,"minSupportedVersionCode":16,"sha256":"${"ab".repeat(32)}","downloadUrl":"https://study.iceleo.asia/download/android/fixture.apk"}}"""
+    @Suppress("DEPRECATION")
+    private val installedCode = PackageInfoCompat.getLongVersionCode(
+        app.packageManager.getPackageInfo(app.packageName,0)
+    )
+    private val nextCode = installedCode + 1
+    private val response = """{"update_available":true,"force":true,"policy":{"checkIntervalHours":24},"latest":{"versionName":"fixture","versionCode":$nextCode,"minSupportedVersionCode":$nextCode,"sha256":"${"ab".repeat(32)}","downloadUrl":"https://study.iceleo.asia/download/android/fixture.apk"}}"""
     private fun check(model:UpdateViewModel,manual:Boolean=false) {
         ins.runOnMainSync { model.check(manual) }
     }
@@ -50,7 +56,7 @@ class IndependentUpdateReviewTest {
             check(first)
             withTimeout(5_000) { first.state.first { it.visible && it.offer?.required==true } }
             assertEquals(1,hits.get())
-            assertTrue(prefs.getLong("lastCheck",0)>0)
+            assertTrue(prefs.getLong("lastSuccessAt",0)>0)
             val reopened=UpdateViewModel(app)
             check(reopened)
             val blocked=withTimeoutOrNull(2_000) { reopened.state.first { it.visible && it.offer?.required==true } }!=null

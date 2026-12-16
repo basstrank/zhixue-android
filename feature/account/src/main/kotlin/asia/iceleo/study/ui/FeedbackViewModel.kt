@@ -75,7 +75,7 @@ internal class FeedbackViewModel(private val savedState: SavedStateHandle) : Vie
                 ensureActive()
                 val result = when (error.problem) {
                     ApiProblem.OFFLINE, ApiProblem.NETWORK, ApiProblem.SERVER, ApiProblem.INVALID_RESPONSE,
-                    ApiProblem.RESPONSE_TOO_LARGE -> FeedbackSubmission.Unconfirmed
+                    ApiProblem.RESPONSE_TOO_LARGE, ApiProblem.UNCONFIRMED_WRITE -> FeedbackSubmission.Unconfirmed
                     else -> FeedbackSubmission.Rejected(error.problem)
                 }
                 saveReceipt(sessionKey, result)

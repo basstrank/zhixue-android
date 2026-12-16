@@ -70,6 +70,12 @@ data class AttendanceEntry(
     val status: AttendanceStatus,
     val type: String? = null,
     val target: AttendanceTarget? = null,
+    /**
+     * Platform identifier of the activity, kept even after it was signed. Signed entries expose no
+     * [target] because there is nothing left to submit, so this key is what lets a refresh prove
+     * that a previously unconfirmed submission actually succeeded.
+     */
+    val activityKey: String? = null,
 )
 
 sealed interface AttendanceTarget {
@@ -213,6 +219,7 @@ internal fun readChaoxingPendingAttendance(payload: Any): List<AttendanceEntry> 
             status = AttendanceStatus.NOT_SIGNED,
             type = activity.text("typeLabel") ?: type?.label ?: "签到类型待确认",
             target = target,
+            activityKey = activity.text("activeId", "activityId", "deadline"),
         )
     }
 
@@ -224,7 +231,10 @@ internal fun readChaoxingChatAttendance(payload: Any): List<AttendanceEntry> =
         val target = if (chatId != null && activeId != null && chatId.isChaoxingActivityId() && activeId.isChaoxingActivityId() &&
             (type == ChaoxingSignType.NORMAL || type == ChaoxingSignType.LOCATION)
         ) AttendanceTarget.Chaoxing(null, null, type, ChaoxingChatActivity(chatId, activeId)) else null
-        AttendanceEntry(activity.text("name", "title") ?: "群聊签到", null, AttendanceStatus.NOT_SIGNED, type?.label, target)
+        AttendanceEntry(
+            activity.text("name", "title") ?: "群聊签到", null, AttendanceStatus.NOT_SIGNED, type?.label, target,
+            activityKey = activeId,
+        )
     }
 
 internal fun String.isChaoxingActivityId(): Boolean = length in 1..32 && first() in '1'..'9' && all { it in '0'..'9' }
@@ -245,6 +255,7 @@ internal fun readIcveAttendance(payload: Any): List<AttendanceEntry> =
             target = record.text("signId")?.takeIf {
                 status == AttendanceStatus.NOT_SIGNED && record.opt("actionable") != false
             }?.let { AttendanceTarget.Icve(it) },
+            activityKey = record.text("signId"),
         )
     }
 

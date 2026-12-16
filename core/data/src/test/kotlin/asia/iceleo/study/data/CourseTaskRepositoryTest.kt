@@ -118,7 +118,27 @@ class CourseTaskRepositoryTest {
         assertNull(repository.restore(session).singleOrNull())
     }
 
+    @Test
+    fun aFailedConfirmationKeepsTheTaskAndBlocksAnotherStartUntilTheWriteSucceeds() = runBlocking {
+        store.failConfirms = true
+        server.enqueue(MockResponse().setResponseCode(200).setBody("""{"task_id":"task-1"}"""))
+        assertEquals("task-1", start())
+        assertEquals("The id must stay visible even before it is stored", "task-1", repository.restore(session).single().taskId)
+
+        // A second start retries the pending confirmation first; while that still fails, it must not
+        // create another task, and it must not report the misleading "may not have been created".
+        val blocked = failure()
+        assertEquals(ApiProblem.RECEIPT_STORAGE, blocked.problem)
+        assertEquals(1, server.requestCount)
+
+        store.failConfirms = false
+        server.enqueue(MockResponse().setResponseCode(200).setBody("""{"task_id":"task-2"}"""))
+        assertEquals("task-2", start())
+        assertEquals("task-2", repository.restore(session).single().taskId)
+    }
+
     private class FakeReceipts : ReceiptStore {
+        var failConfirms = false
         private val rows = mutableMapOf<String, CourseReceipt>()
 
         private fun key(owner: String, page: LearningPage, course: String) = "$owner|${page.name}|$course"
@@ -135,6 +155,7 @@ class CourseTaskRepositoryTest {
         }
 
         override suspend fun confirm(owner: String, page: LearningPage, course: String, taskId: String) {
+            if (failConfirms) throw StudyApiException(ApiProblem.RECEIPT_STORAGE)
             rows[key(owner, page, course)] = CourseReceipt(page, course, taskId, pending = false)
         }
 

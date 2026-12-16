@@ -49,6 +49,8 @@ fun CourseTaskControls(
     openTask: (String) -> Unit,
     openTasks: () -> Unit,
     openWallet: () -> Unit,
+    /** Last task the server confirmed for this course, kept even after a failed attempt. */
+    confirmedTaskId: String? = null,
 ) {
     val context = LocalContext.current
     val preferences = remember(context, platform) {
@@ -137,9 +139,10 @@ fun CourseTaskControls(
                 }
                 Text(if (busy) "正在创建任务…" else "开始学习任务", Modifier.padding(start = 6.dp))
             }
-            if (receipt is LoadState.Ready) {
-                OutlinedButton(onClick = { openTask(receipt.value) }, modifier = Modifier.fillMaxWidth()) {
-                    Text("查看已创建的任务")
+            val openable = (receipt as? LoadState.Ready)?.value ?: confirmedTaskId
+            if (openable != null) {
+                OutlinedButton(onClick = { openTask(openable) }, modifier = Modifier.fillMaxWidth()) {
+                    Text(if (receipt is LoadState.Ready) "查看已创建的任务" else "打开上次创建的任务")
                 }
             }
             if (failed != null) {

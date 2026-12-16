@@ -63,5 +63,7 @@ fun DashboardTaskDetailRoute(
         stopTask = if (canStop) ({ stopTask(taskId) }) else null,
         stopState = stopState,
         anotherStopInProgress = stop != null && stop.taskId != taskId && stop.result == LoadState.Loading,
+        lastQueriedAt = state.lastQueriedAt.takeIf { it > 0 },
+        stalledForMs = state.stalledFor(),
     )
 }

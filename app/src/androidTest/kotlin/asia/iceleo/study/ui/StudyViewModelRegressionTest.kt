@@ -164,14 +164,17 @@ class StudyViewModelRegressionTest {
         val reads = AtomicInteger()
         val writes = AtomicInteger()
         val activity = """{"data":[{"courseId":"course-1","type":"normal","status":"active"}]}"""
+        val refreshed = """{"data":[{"courseId":"course-1","type":"normal","status":"active"},""" +
+            """{"courseId":"course-2","type":"normal","status":"active"}]}"""
         start { path ->
             when (path) {
                 "/chaoxing/tasks" -> {
-                    if (reads.incrementAndGet() == 2) {
+                    val read = reads.incrementAndGet()
+                    if (read == 2) {
                         refreshing.countDown()
                         check(releaseRefresh.await(5, TimeUnit.SECONDS))
                     }
-                    200 to activity
+                    200 to if (read == 2) refreshed else activity
                 }
                 "/chaoxing/sign" -> {
                     writes.incrementAndGet()
@@ -194,6 +197,15 @@ class StudyViewModelRegressionTest {
         } finally {
             releaseRefresh.countDown()
         }
+        // Release the overlapping read, wait until its newer list is applied, then check that it did
+        // not erase the confirmed submission or allow a second write.
+        awaitState { (it.learning.chaoxingPendingAttendance as? LoadState.Ready)?.value?.size == 2 }
+        val settled = model.state.value as SessionState.SignedIn
+        assertTrue(
+            "A confirmed submission must survive an overlapping refresh",
+            settled.learning.attendanceSubmission?.result is LoadState.Ready,
+        )
+        assertEquals(1, writes.get())
     }
 
     @Test fun startingACourseRetainsTheReceiptWhenAnotherCourseIsOpened() = runBlocking {

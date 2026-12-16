@@ -121,7 +121,9 @@ class AccountServicesApiTest {
                 }
             }
 
-            assertEquals(ApiProblem.NETWORK, failure.problem)
+            // The body reached the server before the connection dropped, so this is not a plain
+            // network failure: the result is unknown and must be reviewed instead of replayed.
+            assertEquals(ApiProblem.UNCONFIRMED_WRITE, failure.problem)
             assertEquals(1, sentCount.get())
             assertEquals(1, server.requestCount)
             assertEquals("/api/v1/feedback", server.takeRequest(2, TimeUnit.SECONDS)?.path)
@@ -197,7 +199,7 @@ class AccountServicesApiTest {
             val png = StudyUpload("capture.png", "image/png", byteArrayOf(1))
 
             for (images in listOf(listOf(oversized), listOf(unsupported), List(4) { png })) {
-                assertThrows(IllegalArgumentException::class.java) {
+                assertThrows(StudyApiException::class.java) {
                     runBlocking { services.submitFeedback("测试", "", images) }
                 }
             }

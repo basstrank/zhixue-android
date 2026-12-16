@@ -62,6 +62,8 @@ fun DashboardScreen(
     openAnnouncements: () -> Unit,
     openPage: (StudyPage) -> Unit,
     openTask: (DashboardTask) -> Unit,
+    /** True while a refresh is running even though the current groups stay on screen. */
+    refreshing: Boolean = false,
 ) {
     val loadedTasks = remember(taskStates) {
         taskStates.values.flatMap { (it as? LoadState.Ready)?.value.orEmpty() }
@@ -77,7 +79,7 @@ fun DashboardScreen(
 
     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
         PullToRefreshBox(
-            isRefreshing = taskStates.values.any { it == LoadState.Loading },
+            isRefreshing = refreshing || taskStates.values.any { it == LoadState.Loading },
             onRefresh = {
                 refresh()
                 refreshTasks()

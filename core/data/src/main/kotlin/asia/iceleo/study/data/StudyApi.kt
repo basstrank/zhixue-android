@@ -67,6 +67,7 @@ enum class ApiProblem(val message: String) {
     QR_LOGIN_FAILED("扫码授权未完成，请重新生成二维码后重试。"),
     REDEMPTION_REJECTED("兑换未成功，请检查兑换码或查看钱包账变。"),
     REDEMPTION_UNCONFIRMED("暂未确认兑换结果，请先查看钱包账变。"),
+    UNCONFIRMED_WRITE("请求可能已送达，结果尚未确认，请刷新后核对。"),
 }
 
 class StudyApiException(
@@ -233,7 +234,9 @@ class StudyApi(
             when (error.problem) {
                 ApiProblem.REJECTED, ApiProblem.INVALID_CREDENTIALS ->
                     throw StudyApiException(ApiProblem.REDEMPTION_REJECTED, error.httpStatus)
-                ApiProblem.OFFLINE, ApiProblem.NETWORK, ApiProblem.SERVER, ApiProblem.INVALID_RESPONSE ->
+                ApiProblem.OFFLINE, ApiProblem.NETWORK, ApiProblem.SERVER, ApiProblem.INVALID_RESPONSE,
+                ApiProblem.UNCONFIRMED_WRITE,
+                ->
                     throw StudyApiException(ApiProblem.REDEMPTION_UNCONFIRMED, error.httpStatus)
                 else -> throw error
             }
@@ -510,6 +513,7 @@ class StudyApi(
         val courseStart = kind == RequestKind.COURSE_START
         val learning = kind == RequestKind.LEARNING || courseStart
         var sentCourseStart = false
+        var sentRequest = false
         try {
             val bytes = body?.toString()?.toByteArray(Charsets.UTF_8)
             if (nativeOperation && bytes != null && bytes.size > 9 * 1024 * 1024) {
@@ -517,6 +521,7 @@ class StudyApi(
             }
             transport.execute(path, method, token, bytes, onSent = {
                 sentCourseStart = courseStart
+                sentRequest = true
                 onRequestBodySent?.invoke()
             }) { status, stream ->
                 if (status !in 200..299) {
@@ -551,7 +556,11 @@ class StudyApi(
         } catch (_: JSONException) {
             throw StudyApiException(ApiProblem.INVALID_RESPONSE)
         } catch (_: IOException) {
+            // A failure after the body reached the server may still have been processed. It must not
+            // be reported as a plain network error, otherwise the caller treats the attempt as never
+            // sent and repeats a write that may already have happened.
             if (sentCourseStart) throw StudyApiException(ApiProblem.COURSE_TASK_UNCONFIRMED)
+            if (sentRequest) throw StudyApiException(ApiProblem.UNCONFIRMED_WRITE)
             val available = try {
                 networkAvailable?.invoke()
             } catch (_: SecurityException) {

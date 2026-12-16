@@ -46,6 +46,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import asia.iceleo.study.data.AttendanceEntry
 import asia.iceleo.study.data.AttendanceStatus
+import asia.iceleo.study.data.AttendanceTarget
 import asia.iceleo.study.data.CourseContent
 import asia.iceleo.study.data.CourseEntry
 import asia.iceleo.study.data.DashboardTask
@@ -158,12 +159,16 @@ fun ChaoxingAttendanceScreen(
     pending: LoadState<List<AttendanceEntry>> = LoadState.Idle,
     submission: AttendanceSubmission? = null,
     openAttendance: ((AttendanceEntry) -> Unit)? = null,
-    reconcileSubmission: (() -> Unit)? = null,
+    blocked: (AttendanceTarget) -> Boolean = { false },
+    reconcile: ((AttendanceTarget) -> Unit)? = null,
+    pendingTargets: Set<AttendanceTarget> = emptySet(),
 ) {
     LearningList("待签到活动", if (pending is LoadState.Ready || records is LoadState.Ready) LoadState.Ready(Unit) else pending, refresh) {
-        if (submission != null) item { AttendanceFeedback(submission, reconcileSubmission) }
+        if (submission != null) {
+            item { AttendanceFeedback(submission) { reconcile?.invoke(submission.target) } }
+        }
         if (pending is LoadState.Ready) {
-            attendanceItems(pending.value, "暂无待签到活动", openAttendance, submission)
+            attendanceItems(pending.value, "暂无待签到活动", openAttendance, submission, blocked, reconcile, pendingTargets)
         } else {
             loadStatus(pending, refresh)
         }
@@ -184,12 +189,16 @@ fun AttendanceActivityScreen(
     submission: AttendanceSubmission?,
     openAttendance: (AttendanceEntry) -> Unit,
     header: (@Composable () -> Unit)? = null,
-    reconcileSubmission: (() -> Unit)? = null,
+    blocked: (AttendanceTarget) -> Boolean = { false },
+    reconcile: ((AttendanceTarget) -> Unit)? = null,
+    pendingTargets: Set<AttendanceTarget> = emptySet(),
 ) {
     LearningList(title, activities, refresh, header) {
-        if (submission != null) item { AttendanceFeedback(submission, reconcileSubmission) }
+        if (submission != null) {
+            item { AttendanceFeedback(submission) { reconcile?.invoke(submission.target) } }
+        }
         if (activities is LoadState.Ready) {
-            attendanceItems(activities.value, "暂无待签到活动", openAttendance, submission)
+            attendanceItems(activities.value, "暂无待签到活动", openAttendance, submission, blocked, reconcile, pendingTargets)
         } else {
             loadStatus(activities, refresh)
         }
@@ -252,7 +261,9 @@ fun CourseDetailScreen(
     taskControls: (@Composable () -> Unit)? = null,
     attendanceSubmission: AttendanceSubmission? = null,
     openAttendance: ((AttendanceEntry) -> Unit)? = null,
-    reconcileSubmission: (() -> Unit)? = null,
+    blocked: (AttendanceTarget) -> Boolean = { false },
+    reconcile: ((AttendanceTarget) -> Unit)? = null,
+    pendingTargets: Set<AttendanceTarget> = emptySet(),
 ) {
     var query by rememberSaveable(course.detailKey) { mutableStateOf("") }
     val value = (content as? LoadState.Ready)?.value
@@ -275,10 +286,13 @@ fun CourseDetailScreen(
             }
         },
     ) {
-        if (attendanceSubmission != null) item { AttendanceFeedback(attendanceSubmission, reconcileSubmission) }
+        if (attendanceSubmission != null) {
+            item { AttendanceFeedback(attendanceSubmission) { reconcile?.invoke(attendanceSubmission.target) } }
+        }
         when (value) {
             is CourseContent.Attendance -> attendanceItems(
                 value.entries.sortedBy { it.target == null }, "这门课暂无签到活动", openAttendance, attendanceSubmission,
+                blocked, reconcile, pendingTargets,
             )
             is CourseContent.Lessons -> {
                 if (searchable) item { LearningSearch("搜索章节或课件", query) { query = it } }
@@ -452,6 +466,9 @@ private fun LazyListScope.attendanceItems(
     emptyMessage: String,
     openAttendance: ((AttendanceEntry) -> Unit)? = null,
     submission: AttendanceSubmission? = null,
+    blocked: (AttendanceTarget) -> Boolean = { false },
+    reconcile: ((AttendanceTarget) -> Unit)? = null,
+    pendingTargets: Set<AttendanceTarget> = emptySet(),
 ) {
     if (records.isEmpty()) item { LearningEmpty(emptyMessage) }
     items(records) { record ->
@@ -472,9 +489,15 @@ private fun LazyListScope.attendanceItems(
                     if (target != null) {
                         Button(
                             modifier = Modifier.fillMaxWidth(),
-                            enabled = submission?.result != LoadState.Loading && submission?.blocks(target) != true,
+                            enabled = submission?.result != LoadState.Loading && !blocked(target),
                             onClick = { openAttendance(record) },
                         ) { Text("提交签到") }
+                        if (target in pendingTargets && reconcile != null) {
+                            LearningDescription("上一次提交结果未确认，已暂停重复提交。")
+                            OutlinedButton(onClick = { reconcile(target) }, modifier = Modifier.fillMaxWidth()) {
+                                Text("已核对记录，允许重新提交")
+                            }
+                        }
                     } else {
                         LearningDescription("请在对应平台确认活动要求。")
                     }

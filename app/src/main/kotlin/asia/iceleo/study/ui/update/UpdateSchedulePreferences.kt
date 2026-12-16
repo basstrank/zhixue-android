@@ -1,0 +1,60 @@
+package asia.iceleo.study.ui.update
+
+import android.content.SharedPreferences
+import androidx.core.content.edit
+
+private const val KEY_INSTALL_ID = "installId"
+private const val KEY_LAST_SUCCESS = "lastSuccessAt"
+private const val KEY_INTERVAL_HOURS = "intervalHours"
+private const val KEY_FAILURE_COUNT = "checkFailures"
+private const val KEY_LAST_FAILURE = "lastFailureAt"
+private const val KEY_SNOOZE = "snoozeUntil"
+private const val KEY_LEGACY_LAST_CHECK = "lastCheck"
+
+internal class UpdateSchedulePreferences(private val prefs: SharedPreferences) : UpdateScheduleStore {
+    override fun load(): UpdateScheduleState = UpdateScheduleState(
+        installId = prefs.getString(KEY_INSTALL_ID, null)?.takeIf { it.isNotBlank() },
+        lastSuccessAt = prefs.getLong(KEY_LAST_SUCCESS, 0L)
+            .takeIf { prefs.contains(KEY_LAST_SUCCESS) && it > 0L },
+        intervalHours = prefs.getInt(KEY_INTERVAL_HOURS, UPDATE_DEFAULT_INTERVAL_HOURS),
+        failureCount = prefs.getInt(KEY_FAILURE_COUNT, 0).coerceAtLeast(0),
+        lastFailureAt = prefs.getLong(KEY_LAST_FAILURE, 0L)
+            .takeIf { prefs.contains(KEY_LAST_FAILURE) && it > 0L },
+        snoozeUntil = prefs.getLong(KEY_SNOOZE, 0L),
+        legacyLastCheck = prefs.getLong(KEY_LEGACY_LAST_CHECK, 0L)
+            .takeIf { prefs.contains(KEY_LEGACY_LAST_CHECK) },
+    )
+
+    override fun saveInstallId(installId: String) {
+        prefs.edit { putString(KEY_INSTALL_ID, installId) }
+    }
+
+    override fun saveSchedule(state: UpdateScheduleState) {
+        prefs.edit {
+            if (state.lastSuccessAt == null) {
+                remove(KEY_LAST_SUCCESS)
+            } else {
+                putLong(KEY_LAST_SUCCESS, state.lastSuccessAt)
+            }
+            putInt(KEY_INTERVAL_HOURS, state.intervalHours.coerceIn(1, 168))
+            if (state.failureCount <= 0) {
+                remove(KEY_FAILURE_COUNT)
+            } else {
+                putInt(KEY_FAILURE_COUNT, state.failureCount)
+            }
+            if (state.lastFailureAt == null) {
+                remove(KEY_LAST_FAILURE)
+            } else {
+                putLong(KEY_LAST_FAILURE, state.lastFailureAt)
+            }
+        }
+    }
+
+    override fun clearLegacyLastCheck() {
+        prefs.edit { remove(KEY_LEGACY_LAST_CHECK) }
+    }
+
+    override fun clearSnooze() {
+        prefs.edit { remove(KEY_SNOOZE) }
+    }
+}

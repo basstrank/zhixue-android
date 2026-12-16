@@ -19,6 +19,12 @@ data class LearningState(
     val chaoxingPendingAttendance: LoadState<List<AttendanceEntry>> = LoadState.Idle,
     val attendanceSubmission: AttendanceSubmission? = null,
     val chaoxingChatAttendance: LoadState<List<AttendanceEntry>> = LoadState.Idle,
+    /**
+     * Submissions that are still in flight or whose outcome the platform has not confirmed, keyed by
+     * session page, course and activity. Keeping them per activity means submitting B does not
+     * release A, and an unrelated refresh cannot erase an unresolved write.
+     */
+    val pendingAttendance: Map<AttendanceKey, AttendanceSubmission> = emptyMap(),
 ) {
     fun catalog(platform: LearningPlatform): LoadState<List<CourseEntry>> =
         catalogs[platform] ?: LoadState.Idle
@@ -34,40 +40,90 @@ data class LearningState(
 
     fun loginFor(platform: LearningPlatform): LoadState<PlatformLoginResult> =
         login?.takeIf { it.platform == platform }?.state ?: LoadState.Idle
+
+    /** True while [target] has an in-flight or unconfirmed submission that must not be repeated. */
+    fun blocksAttendance(target: AttendanceTarget, activityKey: String? = null): Boolean =
+        pendingAttendance.values.any { it.blocks(target, activityKey) }
+
+    /** Activities whose submission outcome is still unknown and can be dismissed after review. */
+    val unresolvedAttendanceTargets: Set<AttendanceTarget>
+        get() = pendingAttendance.values.filter { it.unconfirmed }.mapTo(mutableSetOf()) { it.target }
 }
+
+/** Identity of one attendance activity within the current session. */
+data class AttendanceKey(
+    val page: LearningPage,
+    val courseKey: String?,
+    val target: AttendanceTarget,
+    val activityKey: String? = null,
+)
+
+private val unconfirmedProblems = setOf(
+    ApiProblem.NETWORK,
+    ApiProblem.SERVER,
+    ApiProblem.INVALID_RESPONSE,
+    ApiProblem.UNCONFIRMED_WRITE,
+)
 
 data class AttendanceSubmission(
     val page: LearningPage,
     val courseKey: String?,
     val target: AttendanceTarget,
     val result: LoadState<AttendanceResult>,
+    val activityKey: String? = null,
 ) {
-    val unconfirmed: Boolean
-        get() = (result as? LoadState.Failed)?.problem in
-            setOf(ApiProblem.NETWORK, ApiProblem.SERVER, ApiProblem.INVALID_RESPONSE)
+    val key: AttendanceKey get() = AttendanceKey(page, courseKey, target, activityKey)
 
-    fun blocks(target: AttendanceTarget): Boolean = this.target == target && when (result) {
-        LoadState.Loading -> true
-        is LoadState.Ready -> result.value.signed
-        is LoadState.Failed -> unconfirmed
-        else -> false
+    val unconfirmed: Boolean
+        get() = (result as? LoadState.Failed)?.problem in unconfirmedProblems
+
+    fun blocks(target: AttendanceTarget, activityKey: String? = null): Boolean =
+        this.target == target &&
+            (activityKey == null || this.activityKey == null || this.activityKey == activityKey) &&
+            when (result) {
+                LoadState.Loading -> true
+                is LoadState.Ready -> result.value.signed
+                is LoadState.Failed -> unconfirmed
+                else -> false
+            }
+
+    /** True when [entry] proves that this submission already took effect. */
+    fun resolvedBy(entry: AttendanceEntry): Boolean {
+        if (entry.status != AttendanceStatus.SIGNED) return false
+        if (activityKey != null && entry.activityKey != null) return activityKey == entry.activityKey
+        return entry.target != null && entry.target == target
     }
 }
 
 /**
- * Clears a submission once the platform confirms that the activity is signed.
+ * Clears submissions that the platform now reports as signed.
  *
- * A refresh that still lists the activity as open does not prove that an unconfirmed submission
+ * A refresh that still lists an activity as open does not prove that an unconfirmed submission
  * failed: the activity list can lag behind the platform records. Such a result stays visible, and
- * keeps blocking resubmission, until the user reviews the records and dismisses it explicitly.
+ * keeps blocking resubmission, until the platform confirms it or the user dismisses it explicitly.
+ * Signed entries may expose no submit target, so the activity key identifies them. [chat] narrows
+ * the check to the Chaoxing group-chat list (true) or the course/class list (false); both lists
+ * can carry an activity key, and only the list the submission came from may resolve it.
  */
 fun LearningState.reconcileAttendance(
-    pending: AttendanceSubmission?,
     entries: List<AttendanceEntry>?,
-): LearningState = if (pending != null && pending == attendanceSubmission && entries?.any {
-        it.target == pending.target && it.status == AttendanceStatus.SIGNED
-    } == true
-) copy(attendanceSubmission = null) else this
+    page: LearningPage,
+    courseKey: String?,
+    chat: Boolean? = null,
+): LearningState {
+    if (entries.isNullOrEmpty()) return this
+    val signed = entries.filter { it.status == AttendanceStatus.SIGNED }
+    if (signed.isEmpty()) return this
+    val scoped = { submission: AttendanceSubmission ->
+        submission.page == page && submission.courseKey == courseKey &&
+            (chat == null || ((submission.target as? AttendanceTarget.Chaoxing)?.chat != null) == chat) &&
+            signed.any(submission::resolvedBy)
+    }
+    val remaining = pendingAttendance.filterValues { !scoped(it) }
+    val banner = attendanceSubmission?.takeIf { !scoped(it) }
+    return if (remaining.size == pendingAttendance.size && banner === attendanceSubmission) this
+    else copy(pendingAttendance = remaining, attendanceSubmission = banner)
+}
 
 sealed interface PlatformLoginResult {
     data object Authorized : PlatformLoginResult

@@ -20,6 +20,7 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedCard
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -49,6 +50,10 @@ fun DashboardTaskDetailScreen(
     stopTask: (() -> Unit)? = null,
     stopState: LoadState<Unit> = LoadState.Idle,
     anotherStopInProgress: Boolean = false,
+    /** Time of the most recent status query, shown so a stale reading is recognisable. */
+    lastQueriedAt: Long? = null,
+    /** How long the reported progress has not moved, once it exceeds the warning threshold. */
+    stalledForMs: Long? = null,
 ) {
     val task = (tasks as? LoadState.Ready)?.value?.firstOrNull { it.id == taskId }
     val showStop = stopTask != null && task != null && !task.status.terminal && task.status != DashboardTaskStatus.STOPPING
@@ -135,6 +140,25 @@ fun DashboardTaskDetailScreen(
                         }
                         if (statusWarning != null && statusWarning != (tasks as? LoadState.Failed)?.message) {
                             Text(statusWarning, color = MaterialTheme.colorScheme.error)
+                        }
+                        if (task != null && !task.status.terminal) {
+                            val stalled = stalledForMs
+                            if (stalled != null) {
+                                Surface(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    shape = MaterialTheme.shapes.small,
+                                    color = colors.tertiaryContainer,
+                                    contentColor = colors.onTertiaryContainer,
+                                ) {
+                                    Text(
+                                        "进度已 ${stalled / 60_000} 分钟没有变化。服务端仍报告“${task.status.label}”，" +
+                                            "可刷新状态、查看下方日志或结束任务。",
+                                        Modifier.padding(12.dp),
+                                        style = MaterialTheme.typography.bodyMedium,
+                                    )
+                                }
+                            }
+                            lastQueriedAt?.let { DeviceRecordTime(it, label = "最近查询") }
                         }
                         Row(
                             modifier = Modifier.fillMaxWidth(),

@@ -1,18 +1,18 @@
 # 知学 Android 0.2.0 开发进度
 
-更新于 2026 年 12 月 13 日 22:10，时间按北京时间记录。对应[方案 C 与首版验收矩阵](./知学Android_0.2.0_架构与界面升级方案.md) · [功能验收报告](./知学Android_0.2.0_功能验收报告.md) · [安卓开发文档](./安卓开发文档.md)。
+更新于 2026 年 12 月 14 日，时间按北京时间记录。对应[方案 C 与首版验收矩阵](./知学Android_0.2.0_架构与界面升级方案.md) · [独立核验报告](./知学Android_0.2.0_独立核验报告_20261214.md) · [代码审查报告](./知学Android_0.2.0_代码审查报告_20261214.md) · [功能验收报告](./知学Android_0.2.0_功能验收报告.md) · [安卓开发文档](./安卓开发文档.md)。
 
-**当前状态：0.2.0 主应用与设备测试源码已恢复编译，Debug 包 `0.2.0 (15)` 已生成并在 Android 15 模拟器完成安装、冷启动、深浅色、大字体与横屏抽查，并以 0.1.13 为样本完成同证书覆盖安装。JVM 单测 143 项、设备测试 51 项全部通过，Lint 无错误；Release APK 与 AAB 在未配置签名的情况下通过 R8 构建。**
+**当前状态：独立核验提出的 7 个问题已全部修复并有回归证据；随后完成全量代码审查，又修复 3 个缺陷（签到核对列表归属、回执写库失败后的重复创建、反馈校验异常）。全量 JVM 单测 165 项、设备测试 52 项通过，两个核验类在隔离运行中分别 7 项与 1 项通过，Lint 无错误；Debug `0.2.0 (15)` 在 Android 15 模拟器安装运行。** 12 月 13 日的记录保留在第二至九节，第十节为核验问题修复，第十一节为代码审查。
 
-剩余工作集中在真实账号与测试环境联调、服务端更新接口、正式签名与真机验收。本文档记录本轮全部改动、实测证据与遗留项，接手时按第六、七节执行。
+剩余工作集中在真实账号与测试环境联调、服务端更新接口、正式签名与真机验收，详见第七节与第十节末尾。
 
 ## 一、版本与工作区
 
-| 项目 | 2026-12-13 22:10 核对结果 |
+| 项目 | 2026-12-14 核对结果 |
 | --- | --- |
-| Git 基线 | 分支 `codex/android-0.1.13`，跟踪 `origin/codex/android-0.1.13`，HEAD 仍为 `e84cf61`。全部迁移工作与用户原有改动留在工作区，本轮未提交、未推送 |
-| 开发版本 | [app 构建配置](./app/build.gradle.kts)：`asia.iceleo.study`，`0.2.0`，versionCode 15，minSdk 26，compileSdk/targetSdk 35 |
-| 变更保护 | 未执行 `git reset --hard`、`git clean`，未从旧提交覆盖代码，未提交密钥或本地配置。原应用内更新、构建、签名与 CI 配置均保留 |
+| Git 基线 | 分支 `codex/android-0.1.13`，HEAD 为 `ba30e12`（提交名 “Upgrade Zhixue Android to the modular 0.2.0 preview”，已包含 10 个模块、核验用例与文档）。本轮改动未提交，留在工作区 |
+| 开发版本 | [app 构建配置](./app/build.gradle.kts)：`asia.iceleo.study`，`0.2.0`，versionCode 15，minSdk 26，compileSdk/targetSdk 35。本轮未改变版本码，避免与用户手机已安装的 15 冲突 |
+| 变更保护 | 未执行 `git reset --hard`、`git clean`，未整项目覆盖，未提交或推送。核查以只读方式对比原路径与 `core/`、`feature/` 新路径 |
 | 模块 | `:app`、`:core:data`、`:core:database`、`:core:designsystem`、`:core:ui`、`:feature:home`、`:feature:learning`、`:feature:task`、`:feature:wallet`、`:feature:account`，共 10 个 |
 
 迁移后 Git 会同时列出原 `app` 路径的删除和 `core/`、`feature/` 的未跟踪文件，接手时两侧都要检查。备份或提交须按路径审阅，避免把测试日志、本地工具链和无关资料一起纳入。
@@ -102,8 +102,8 @@
 | 主程序编译 | `gradle :app:compileDebugKotlin` | 通过，此前 2 处 5 条诊断全部消除 |
 | 设备测试编译 | `gradle :app:compileDebugAndroidTestKotlin` | 通过 |
 | JVM 单测（全模块，强制重跑） | `gradle --rerun-tasks testDebugUnitTest` | **143 项通过，0 失败 0 错误 0 跳过，14 个套件**；其中 `core:data` 130、`feature:task` 6、`:app` 7 |
-| Lint（全模块） | `gradle lintDebug` | **0 错误，21 条警告**（均为依赖版本建议、`toUri` KTX 建议、备份规则与 ExifInterface 提示） |
-| Debug 包 | `gradle :app:assembleDebug` | `app-debug.apk`，`0.2.0 (15)`，12,173,754 字节，SHA-256 `11d5465370673e11915728289d3adea9e11604963409744fecab955d319b5c16` |
+| Lint（全模块） | `gradle lintDebug` | 12 月 13 日 0 错误、21 条警告；12 月 14 日复核 0 错误、26 条警告 |
+| Debug 包 | `gradle :app:assembleDebug` | 12 月 13 日产物 12,173,754 字节；**12 月 14 日复核产物见第十节** |
 | 设备测试包 | `gradle :app:assembleDebugAndroidTest` | `app-debug-androidTest.apk` 生成 |
 | 设备测试（Android 15 模拟器 `ZhixueApi35`，API 35 x86_64） | `gradle :app:connectedDebugAndroidTest` | **51 项通过，0 失败，用时 71.2 秒** |
 | Release 构建 | `gradle :app:assembleRelease :app:bundleRelease` | 通过（R8 + 资源压缩）：`app-release-unsigned.apk` 1,881,914 字节、`app-release.aab` 4,523,451 字节，均为 `0.2.0 (15)` |
@@ -133,10 +133,10 @@
 
 | 产物 | 路径 | 版本 | 说明 |
 | --- | --- | --- | --- |
-| Debug APK | `app/build/outputs/apk/debug/app-debug.apk` | `0.2.0 (15)` | 已在模拟器安装并启动；可直接分发体验 |
-| 设备测试 APK | `app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk` | — | 配合 `connectedDebugAndroidTest` 使用 |
-| Release APK | `app/build/outputs/apk/release/app-release-unsigned.apk` | `0.2.0 (15)` | 未签名，未安装验证 |
-| Release AAB | `app/build/outputs/bundle/release/app-release.aab` | `0.2.0 (15)` | 未签名，待正式签名后上传 |
+| Debug APK | `app/build/outputs/apk/debug/app-debug.apk` | `0.2.0 (15)` | 12,190,138 字节，SHA-256 `f7ee371c55c0414a76fb158f121cecfb5e814a588a3c8e7987d7ca01a35044b8`；已在模拟器安装、启动并通过全部设备测试 |
+| 设备测试 APK | `app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk` | — | 默认套件 52 项；核验类需另行加入后单独运行 |
+| Release APK | `app/build/outputs/apk/release/app-release-unsigned.apk` | `0.2.0 (15)` | 1,881,914 字节，未签名，未安装验证 |
+| Release AAB | `app/build/outputs/bundle/release/app-release.aab` | `0.2.0 (15)` | 4,545,127 字节，未签名，待正式签名后上传 |
 
 构建输出目录会随重新构建变化，分发前须重新核对包内版本号与签名。
 
@@ -170,7 +170,6 @@
 | 5 | 发布候选包 | 全模块单测、设备测试、Lint、Release 签名构建，留存版本、证书指纹与 APK 摘要 |
 
 ## 九、接手复测命令
-
 从项目根目录运行 [build-android.ps1](./build-android.ps1) 可自动处理中文路径与本地工具链；单独执行 Gradle 时使用 JDK 17、Android SDK 35，并在英文路径或临时盘符下运行。
 
 ```powershell
@@ -193,3 +192,83 @@
 ```
 
 后续每轮在此追加日期、基线提交、变更范围、实跑命令、报告与产物版本、剩余阻塞。验收项仅在对应操作实际通过后更新状态。
+
+## 十、12 月 14 日独立核验 7 个问题的修复与复测
+
+基线为提交 `ba30e12`（原 `e84cf61` 加全部模块迁移工作已入库），问题来源见[独立核验报告](./知学Android_0.2.0_独立核验报告_20261214.md)。核验用例保存在 `verification/0.2.0/`，**不参与默认测试套件**；需要时复制到 `app/src/androidTest/kotlin/asia/iceleo/study/ui/` 重新构建设备测试包并单独运行（原因见下文“核验类不进入默认套件”）。
+
+### 修复前后逐条对照
+
+| # | 场景 | 修复前实际表现 | 根因 | 修复后结果 |
+| --- | --- | --- | --- | --- |
+| 1 | 签到请求已发出后断网 | 返回 `OFFLINE`，同一活动立即重发，共 2 次写请求 | [StudyApi](./core/data/src/main/kotlin/asia/iceleo/study/data/StudyApi.kt) 只在课程任务上记录“已发送”，签到发送后断网被当作未发送 | 传输层记录请求体是否已写出。发送后失败统一映射为新增的 `UNCONFIRMED_WRITE`，进入待核实并阻止重发。`offlineAfterBodyWasSentBlocksRetry` 通过，写入 1 次 |
+| 2 | 跨活动签到防重 | A 未确认后提交 B 成功，再点 A 又发出第 3 次请求 | [LearningState](./feature/learning/src/main/kotlin/asia/iceleo/study/ui/LearningState.kt) 只保留最近一次提交，B 覆盖了 A 的待核实状态 | 按“页面 + 课程 + 活动 + 活动标识”保存待核实记录（`pendingAttendance`），B 不覆盖 A；活动行内提供“已核对记录，允许重新提交”。`blocksAAfterUnconfirmedAThenB` 通过，累计写入 2 次 |
+| 3 | 智慧职教已签核对 | 刷新同一 `signId` 得到 `myStatus=1` 后仍保留待确认提示 | [LearningRecords](./core/data/src/main/kotlin/asia/iceleo/study/data/LearningRecords.kt) 对已签条目清空提交目标，核对逻辑靠目标匹配，无法识别已签 | 条目新增只读 `activityKey`（智慧职教为 `signId`，学习通为活动标识），核对按活动标识匹配；已签后清除提示并继续禁用提交。`icveSignedResultReconcilesUnconfirmedSubmission` 通过 |
+| 4 | 同课再次创建失败后旧任务入口消失 | 402 后用 R 点处理，返回课程页旧任务按钮消失 | [StudyViewModel](./app/src/main/kotlin/asia/iceleo/study/ui/StudyViewModel.kt) 只保留“本次尝试”状态，失败即覆盖上次成功编号 | 新增 `confirmedTaskIds`，与本次尝试分开保存；失败、进入钱包、返回及重启后仍显示“打开上次创建的任务”；解除失败时恢复该编号。`confirmedCourseLinkSurvivesSecondRejection` 通过 |
+| 5 | 服务端成功、本地写回失败 | 重建状态后只剩待核实，无法直接打开真实编号 | [CourseTaskRepository](./core/data/src/main/kotlin/asia/iceleo/study/data/CourseTaskRepository.kt) 吞掉写回异常，编号只存在于内存且重启丢失 | 写库失败时登记“待持久化编号”，`restore()` 先重试确认写库，失败时仍按已知编号呈现为已确认；不再要求用户错误确认“未创建”。`confirmationWriteFailureSurvivesViewModelRecreation` 通过 |
+| 6 | 强制更新状态随重建丢失 | 重建 ViewModel 后自动检查 0 次且不阻断，手动检查才恢复 | [UpdateViewModel](./app/src/main/kotlin/asia/iceleo/study/ui/update/UpdateViewModel.kt) 只持久化下载记录，未保存强制策略，重建后先被 24 小时节流拦截 | 强制策略按服务端周期持久化（含有效期），重建后先恢复强更阻断再执行普通节流；撤回、过期、版本已升级或策略失效时自动清除，普通检查失败不会误锁。`requiredOfferIsRestoredBeforeAutomaticThrottle` 通过 |
+| 7 | Room v1 待核实行失去防重 | v1 中 `taskId` 为 NULL 的行迁到 v2 后可再次预留 | [StudyDatabase](./core/database/src/main/kotlin/asia/iceleo/study/database/StudyDatabase.kt) 迁移只加默认值为 0 的列 | 迁移按旧语义回填 `pending = 1 WHERE taskId IS NULL`，有编号的行保持已确认。`v1NullReceiptRemainsBlockedAfterMigration` 通过 |
+
+第 8 项旧会话失效保护保持通过：`staleSessionExpiryDoesNotLogOutCurrentUser` 断言当前会话对象未被替换。
+
+### 同时补齐的相邻缺口
+
+- **日志去重**：[TaskLogLoader](./feature/task/src/main/kotlin/asia/iceleo/study/ui/TaskLogLoader.kt) 追加分页时按“尾部与来页前缀的重叠”去重，内容相同但确实发生多次的事件仍保留；分页游标不前进时停止补读，避免重复请求同一页。新增 5 项单测。
+- **进度停滞提示**：[TaskDetailViewModel](./feature/task/src/main/kotlin/asia/iceleo/study/ui/TaskDetailViewModel.kt) 分开记录“最近查询时间”与“进度最后变化时间”，连续 2 分钟无变化时详情页提示停滞，并保留刷新、日志与结束确认入口。新增 4 项单测。当服务端持续返回 `running 2/129` 时，页面显示“进度已 N 分钟没有变化”，同时展示最近查询时间。
+- **刷新不再清空列表**：课程目录与工作台任务刷新时保留已加载内容，只在首次加载显示骨架屏；工作台用独立 `dashboardRefreshing` 驱动下拉刷新指示，刷新失败仍显示旧数据与来源错误。
+- **签到入口**：待核实活动在列表内直接提供解除入口，未确认结果不再只能通过提示条处理。
+- **强更策略落盘**：冒烟测试发现更新核验类运行后应用仍显示模拟强制更新弹窗。原因是策略写入使用 `apply()`，异步落盘可能晚于测试清理；改为 `commit()` 先落盘、再公开状态。清理模拟器应用数据后重新验证：核验类通过且无残留，应用冷启动回到正常登录页。
+- **强更策略判定抽成纯函数**：新增 `storedRequiredPolicy` / `readRequiredPolicy`，把“必填、未安装、未过期、元数据可解析”的判定从 ViewModel 移出并由 6 项单测覆盖（有效、到窗口边界失效、已安装或更新、可选不记忆、损坏数据、间隔上下限）。撤回（服务端返回无更新）沿用检查成功后清除策略的路径。
+- **界面适配实机抽查**：在模拟器上以 `uiautomator` 取控件坐标操作，记录注册页、找回密码页、150% 字体、320dp 窄屏、横屏滚动与动画关闭共 12 张截图（`.android-toolchain/ui-20261214/`）。窄屏与横屏下表单逐项可滚动到提交按钮，150% 字体无截断，三项动画缩放关闭后应用正常渲染且进程存活。
+
+### 复测证据（2026-12-14）
+
+| 检查 | 命令 | 结果 |
+| --- | --- | --- |
+| 全量 JVM 单测 | `gradle --rerun-tasks testDebugUnitTest` | 12-14 白天 **158 项通过**（原 143 + 日志去重 5 + 停滞 4 + 强更策略 6），0 失败；晚代码审查后再增至 **165 项**，见第十一节 |
+| 原有设备测试（不含两个核验类） | `adb -s emulator-5554 shell am instrument -w <runner>` | **OK (52 tests)**（原 51 + 迁移用例新增 1），`.android-toolchain/final-suite-20261214.txt` |
+| 业务核验类（独立运行） | `-e class asia.iceleo.study.ui.IndependentReviewTest` | **OK (7 tests)**，`.android-toolchain/final-independent-review-20261214.txt` |
+| 更新核验类（独立运行） | `-e class asia.iceleo.study.ui.IndependentUpdateReviewTest` | **OK (1 test)**，`.android-toolchain/final-independent-update-20261214.txt` |
+| 测试环境 | Android 15（API 35）x86_64 模拟器 `emulator-5554` | 全部命令显式指定 `-s emulator-5554`；同期用户手机 `c3991423` 在线，未对其执行任何安装或测试 |
+
+核验类首次运行结果为 `Tests run: 7, Failures: 1`（`blocksAAfterUnconfirmedAThenB` 超时）。排查发现成功提交被误留在待核实集合，导致提示条一直显示未确认状态；修正为仅“进行中或结果不明”的提交进入待核实集合后通过。该过程说明核验用例确实覆盖了本轮新增的状态模型。
+
+### 核验类不进入默认套件
+
+`IndependentReviewTest` 与 `IndependentUpdateReviewTest` 保留在 `verification/0.2.0/`，需要时复制到 `app/src/androidTest/kotlin/asia/iceleo/study/ui/` 重新构建设备测试包并单独运行，运行后移除。原因是更新核验类会安装进程级 HTTPS 处理器且不会移除：同一进程里后续的界面测试会启动 `MainActivity`，其回到前台的更新检查会被模拟响应命中，从而把测试用的强制更新策略写入应用偏好。
+
+该现象在合并运行时复现过：全部 60 项一起运行后，模拟器上的应用残留 `requiredPolicy`，冷启动弹出“更新至 fixture”的强制更新弹窗。分离运行后默认套件不再残留，应用冷启动回到正常登录页。这也解释了为何核验报告要求这两个类“独立存放，不参与默认测试”。
+
+## 十一、12 月 14 日晚全量代码审查
+
+通读全部主源码（59 个文件、约 10,650 行）与测试源码，配合静态扫描、构建、单测、设备测试和模拟器操作复核。完整报告见[代码审查报告](./知学Android_0.2.0_代码审查报告_20261214.md)。
+
+### 修复的 3 个缺陷
+
+| # | 位置 | 问题 | 修复 |
+| --- | --- | --- | --- |
+| 1 | `LearningState.reconcileAttendance` / `LearningStore` | 学习通“课程/班级待签”与“群聊”两份列表的活动标识可能重号；群聊已签会误清课程活动的未确认提交 | 核对增加来源范围参数，只有同一列表的已签记录才生效。新增 6 项单测（`AttendanceReconcileTest`） |
+| 2 | `CourseTaskRepository.start` | 服务端已返回任务编号但本地 `confirm` 写库失败时，再次创建同课程任务会被误报“任务未确认” | 创建前先重试未落盘的确认；仍失败时明确报 `RECEIPT_STORAGE` 且不发送创建请求。`CourseTaskRepositoryTest` 增至 7 项 |
+| 3 | `AccountServicesApi.submitFeedback` | 附件校验用 `require` 抛 `IllegalArgumentException`，而视图模型只捕获 `StudyApiException`，异常会终止协程 | 改为 `StudyApiException`（拒绝/内容过大），界面按普通失败提示。更新 `AccountServicesApiTest` 断言 |
+
+### 复核后保持的结论
+
+- 会话身份比对、签到防重（发送后断网、跨活动、刷新竞争）、任务回执分离与写库恢复、强制更新策略恢复、Room v1 迁移均保持通过。
+- 会话与课程缓存加密、禁止明文 HTTP、关闭备份、日志敏感信息替换、密码夹复制清理均确认存在且生效。
+- 本轮记录为设计观察、未改代码的项目：原生 POST 的 401 分类依赖服务端错误码或英文旧提示；账户服务页刷新时旧内容短暂被 Loading 覆盖；找回密码冷却时间存的是运行时刻；进程内“待持久化编号”不跨进程且历史页仍缺“关联已有任务”入口；学习通活动标识在缺少 `activeId` 时回退到截止时间；日志游标不前进且返回非空时判为非法响应；Release 仍未签名、未安装运行。
+
+### 复测证据
+
+| 检查 | 结果 |
+| --- | --- |
+| JVM 单测（强制重跑） | **165 项通过**，0 失败 |
+| 设备测试（默认套件，`emulator-5554`） | **OK (52 tests)**，`.android-toolchain/review-suite-20261214.txt` |
+| 核验类（隔离运行） | **OK (7 tests)**、**OK (1 test)** |
+| Lint | 0 错误，24 条警告 |
+| Debug APK | `0.2.0 (15)`，12,190,138 字节，SHA-256 `142b38ddf41211ca0d78e499c79ffe907f067f444c5c4e07cd3c2ec8e06d16a6`；冷启动 1860 毫秒无崩溃 |
+
+### 本轮新增或修改的测试文件
+
+- 新增 `feature/learning/src/test/kotlin/asia/iceleo/study/ui/AttendanceReconcileTest.kt`（6 项）。
+- `core/data` 的 `CourseTaskRepositoryTest` 增加 1 项写库失败场景。
+- `core/data` 的 `AccountServicesApiTest` 更新附件校验断言。

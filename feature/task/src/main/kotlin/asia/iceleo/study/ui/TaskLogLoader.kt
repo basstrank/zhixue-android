@@ -24,6 +24,27 @@ data class TaskLogs(
         this.source == source && this.taskId == taskId
 }
 
+/**
+ * Appends one log page, dropping only the prefix that repeats the tail we already have.
+ *
+ * Cursors overlap in practice, so a page can repeat events that were already appended. Identical
+ * events are legitimate in their own right, so only a real overlap is removed; a page that merely
+ * repeats the same text without an overlapping boundary is kept as separate events.
+ */
+internal fun mergeTaskLogs(
+    existing: List<DashboardTaskLog>,
+    incoming: List<DashboardTaskLog>,
+): List<DashboardTaskLog> {
+    if (incoming.isEmpty()) return existing
+    if (existing.isEmpty()) return incoming
+    for (overlap in minOf(existing.size, incoming.size) downTo 1) {
+        if (existing.takeLast(overlap) == incoming.take(overlap)) {
+            return existing + incoming.drop(overlap)
+        }
+    }
+    return existing + incoming
+}
+
 class TaskLogLoader(
     private val scope: CoroutineScope,
     private val api: StudyApi,
@@ -62,7 +83,7 @@ class TaskLogLoader(
                 val loaded = try {
                     val page = api.dashboardTaskLogs(session.accessToken, source, taskId, loading.cursor)
                     loading.copy(
-                        entries = (loading.entries + page.entries).takeLast(MAX_VISIBLE_TASK_LOGS),
+                        entries = mergeTaskLogs(loading.entries, page.entries).takeLast(MAX_VISIBLE_TASK_LOGS),
                         cursor = page.cursor,
                         loading = false,
                     )
@@ -81,6 +102,12 @@ class TaskLogLoader(
                     return@launch
                 }
                 readAfterCurrent = false
+                // A final read that returns the same cursor and the same entries means the last page
+                // is already complete; stop instead of polling the same page until the timeout.
+                if (loaded == loading.copy(loading = false) && loaded.message == null) {
+                    updateLogs(session, loaded)
+                    return@launch
+                }
                 loading = loaded.copy(loading = true, message = null)
                 updateLogs(session, loading)
             }

@@ -341,6 +341,7 @@ internal fun SignedInApp(
                 DashboardScreen(
                     balance = latestState.balance,
                     taskStates = latestState.dashboardTasks,
+                    refreshing = latestState.dashboardRefreshing,
                     refresh = { model.refreshBalance() },
                     refreshTasks = model::loadDashboardTasks,
                     openAnnouncements = { nav.navigate(ANNOUNCEMENTS) { launchSingleTop = true } },
@@ -520,6 +521,7 @@ internal fun SignedInApp(
                                 enabled = !courseId.isNullOrBlank() && content is LoadState.Ready &&
                                     learning.cachedCatalogs[page.platform] == null,
                                 receipt = latestState.courseTaskReceipts[taskKey] ?: LoadState.Idle,
+                                confirmedTaskId = latestState.confirmedTaskIds[taskKey],
                                 start = { model.startCourseTask(taskKey, it) },
                                 openTask = { openTask(source, it) },
                                 openTasks = { openTaskHistory(source) },
@@ -539,7 +541,9 @@ internal fun SignedInApp(
                             CourseDetailScreen(
                                 course, content, attendance = true, refresh = refresh,
                                 attendanceSubmission = submission, openAttendance = openAttendance,
-                                reconcileSubmission = model::dismissAttendanceSubmission,
+                                blocked = model::blocksAttendance,
+                                reconcile = { model.dismissAttendanceSubmission(it) },
+                                pendingTargets = learning.unresolvedAttendanceTargets,
                             )
                         }
                     } else {
@@ -634,7 +638,7 @@ private fun LearningDestination(
             },
             openTasks = openTasks ?: {},
             openAccount = openAccount,
-            reconcileSubmission = model::dismissAttendanceSubmission,
+            reconcileSubmission = { model.dismissAttendanceSubmission(it) },
         )
     } else {
         CoursesScreen(

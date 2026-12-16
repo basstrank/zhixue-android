@@ -24,10 +24,14 @@ internal sealed interface SessionState {
         val learning: LearningState = LearningState(),
         val sessionSaved: Boolean = true,
         val dashboardTasks: Map<DashboardTaskSource, LoadState<List<DashboardTask>>> = emptyMap(),
+        /** True while the dashboard task list is being refreshed; loaded groups stay visible. */
+        val dashboardRefreshing: Boolean = false,
         val recharge: RechargeState = RechargeState(),
         val taskLogs: TaskLogs? = null,
         val courseTaskStop: CourseTaskStop? = null,
         val courseTaskReceipts: Map<CourseTaskKey, LoadState<String>> = emptyMap(),
+        /** Last task id the server confirmed per course, kept apart from the current attempt state. */
+        val confirmedTaskIds: Map<CourseTaskKey, String> = emptyMap(),
         val receiptsError: String? = null,
     ) : SessionState
 }

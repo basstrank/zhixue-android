@@ -29,16 +29,26 @@ require(updateSigningSha256.isEmpty() || updateSigningSha256.matches(Regex("[0-9
     "ZHIXUE_UPDATE_SIGNER_SHA256 must be a SHA-256 certificate fingerprint in hexadecimal."
 }
 val missingReleaseSigningKeys = releaseSigningValues.filterValues { it == null }.keys
-
-if (missingReleaseSigningKeys.isNotEmpty() && missingReleaseSigningKeys.size < releaseSigningKeys.size) {
-    val missingInputs = missingReleaseSigningKeys.joinToString { "$it (${releaseSigningKeys.getValue(it)})" }
-    val validateReleaseSigning = tasks.register("validateZhixueReleaseSigning") {
-        doLast { throw GradleException("Missing Zhixue release signing inputs: $missingInputs") }
+val releaseSigningProblems = buildList {
+    if (missingReleaseSigningKeys.isNotEmpty()) {
+        add("missing " + missingReleaseSigningKeys.joinToString { "$it (${releaseSigningKeys.getValue(it)})" })
     }
-    tasks.configureEach {
-        if (name == "packageRelease" || name == "packageReleaseBundle") {
-            dependsOn(validateReleaseSigning)
+    if (updateSigningSha256.isEmpty()) {
+        add("missing ZHIXUE_UPDATE_SIGNER_SHA256 (zhixue.update.signerSha256)")
+    }
+}
+val validateReleaseSigning = tasks.register("validateZhixueReleaseSigning") {
+    doLast {
+        if (releaseSigningProblems.isNotEmpty()) {
+            throw GradleException(
+                "Zhixue release signing is not ready: ${releaseSigningProblems.joinToString("; ")}",
+            )
         }
+    }
+}
+tasks.configureEach {
+    if (name == "packageRelease" || name == "packageReleaseBundle") {
+        dependsOn(validateReleaseSigning)
     }
 }
 
@@ -50,10 +60,9 @@ android {
         applicationId = "asia.iceleo.study"
         minSdk = 26
         targetSdk = 35
-        versionCode = 15
-        versionName = "0.2.0"
+        versionCode = 16
+        versionName = "0.2.1"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
-        buildConfigField("String", "UPDATE_SIGNER_SHA256", "\"$updateSigningSha256\"")
     }
 
     signingConfigs {
@@ -68,7 +77,12 @@ android {
     }
 
     buildTypes {
+        debug {
+            // Keep local Debug update checks working with the installed debug certificate.
+            buildConfigField("String", "UPDATE_SIGNER_SHA256", "\"\"")
+        }
         release {
+            buildConfigField("String", "UPDATE_SIGNER_SHA256", "\"$updateSigningSha256\"")
             signingConfig = signingConfigs.findByName("release")
             isMinifyEnabled = true
             isShrinkResources = true
@@ -116,6 +130,7 @@ dependencies {
     implementation("androidx.navigation:navigation-compose:2.8.9")
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20250107")
+    testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.7.3")
     androidTestImplementation(platform("androidx.compose:compose-bom:2025.04.01"))
     androidTestImplementation("androidx.compose.ui:ui-test-junit4")
     androidTestImplementation("androidx.test.ext:junit:1.2.1")

@@ -18,16 +18,20 @@ import org.junit.Test
 import org.junit.runner.RunWith
 
 /**
- * Upgrades a real version 1 receipt database the way 0.1.13 wrote it.
+ * Upgrades a real version 1 receipt database the way 0.1.13 and the v1 development builds wrote it.
  *
- * The migration must add the pending-attempt marker without losing the task id confirmed by the
- * previous release, and the migrated table must keep accepting reservations afterwards.
+ * Version 1 stored no pending marker, so a row without a task id recorded an attempt whose outcome
+ * was never confirmed; the migration must mark it pending instead of leaving it open for a new
+ * submission. Rows with a task id stay confirmed and openable.
  */
 @RunWith(AndroidJUnit4::class)
 class DatabaseMigrationTest {
     private val context = InstrumentationRegistry.getInstrumentation().targetContext
     private val databaseName = "migration-${UUID.randomUUID()}.db"
     private val owner = "device-upgrade"
+    private val page = LearningPage.CHAOXING_COURSES
+    private val confirmedCourse = "81_104_207"
+    private val pendingCourse = "84_105_222"
 
     @Before
     fun writeVersionOneDatabase() {
@@ -47,7 +51,11 @@ class DatabaseMigrationTest {
             )
             database.execSQL(
                 "INSERT INTO course_receipts (owner, page, course, taskId) VALUES(?, ?, ?, ?)",
-                arrayOf(owner, LearningPage.CHAOXING_COURSES.name, "81_104_207", "task-old"),
+                arrayOf(owner, page.name, confirmedCourse, "task-old"),
+            )
+            database.execSQL(
+                "INSERT INTO course_receipts (owner, page, course, taskId) VALUES(?, ?, ?, NULL)",
+                arrayOf(owner, page.name, pendingCourse),
             )
             database.version = 1
         }
@@ -59,13 +67,34 @@ class DatabaseMigrationTest {
             .build()
 
     @Test
-    fun keepsTheConfirmedTaskAndReportsNoPendingAttempt() = runBlocking {
+    fun keepsTheConfirmedTaskAndBackfillsTheNullAttemptAsPending() = runBlocking {
         val database = openMigrated()
         try {
-            val rows = database.receipts().list(owner)
-            assertEquals(1, rows.size)
-            assertEquals("task-old", rows.single().taskId)
-            assertFalse(rows.single().pending)
+            val rows = database.receipts().list(owner).associateBy { it.course }
+            assertEquals(2, rows.size)
+            val confirmed = rows.getValue(confirmedCourse)
+            assertEquals("task-old", confirmed.taskId)
+            assertFalse("A v1 row with a task id must stay confirmed", confirmed.pending)
+
+            val unconfirmed = rows.getValue(pendingCourse)
+            assertEquals(null, unconfirmed.taskId)
+            assertTrue("A v1 row without a task id must be marked pending", unconfirmed.pending)
+        } finally {
+            database.close()
+            context.deleteDatabase(databaseName)
+        }
+    }
+
+    @Test
+    fun theMigratedNullAttemptCannotBeReservedAgain() = runBlocking {
+        val database = openMigrated()
+        try {
+            val store = RoomReceiptStore(database.receipts())
+            assertFalse(
+                "A pending v1 attempt must block another submission",
+                store.reserve(owner, page, pendingCourse),
+            )
+            assertTrue(store.reserve(owner, page, confirmedCourse))
         } finally {
             database.close()
             context.deleteDatabase(databaseName)
@@ -77,17 +106,15 @@ class DatabaseMigrationTest {
         val database = openMigrated()
         try {
             val store = RoomReceiptStore(database.receipts())
-            val page = LearningPage.CHAOXING_COURSES
-            val course = "81_104_207"
 
-            assertTrue(store.reserve(owner, page, course))
-            val reserved = store.list(owner).single()
+            assertTrue(store.reserve(owner, page, confirmedCourse))
+            val reserved = store.list(owner).single { it.course == confirmedCourse }
             assertEquals("task-old", reserved.taskId)
             assertTrue(reserved.pending)
-            assertFalse(store.reserve(owner, page, course))
+            assertFalse(store.reserve(owner, page, confirmedCourse))
 
-            store.confirm(owner, page, course, "task-new")
-            val confirmed = store.list(owner).single()
+            store.confirm(owner, page, confirmedCourse, "task-new")
+            val confirmed = store.list(owner).single { it.course == confirmedCourse }
             assertEquals("task-new", confirmed.taskId)
             assertFalse(confirmed.pending)
         } finally {

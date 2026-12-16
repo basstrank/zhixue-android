@@ -18,10 +18,17 @@ import kotlinx.coroutines.flow.update
 
 data class CourseTaskStop(val taskId: String, val result: LoadState<Unit>)
 
+/** How long the reported progress may stay unchanged before the detail page warns about it. */
+internal const val STALL_WARNING_MS = 120_000L
+
 internal data class TaskDetailState(
     val task: DashboardTask? = null,
     val messages: List<DashboardTaskLog> = emptyList(),
     val failure: LoadState.Failed? = null,
+    /** When the status was last read, success or not, so the page can show query freshness. */
+    val lastQueriedAt: Long = 0L,
+    /** When the server-reported progress last changed. */
+    val progressChangedAt: Long = 0L,
 ) {
     fun tasks(listed: LoadState<List<DashboardTask>>?): LoadState<List<DashboardTask>> {
         if (task == null) return listed?.takeUnless { it == LoadState.Idle } ?: failure ?: LoadState.Idle
@@ -30,7 +37,14 @@ internal data class TaskDetailState(
         return LoadState.Ready(listOf(shown))
     }
 
-    fun withStatus(status: DashboardTask): TaskDetailState {
+    /** Elapsed time since the progress last moved, or null while the task is not running. */
+    fun stalledFor(now: Long = lastQueriedAt): Long? {
+        val current = task ?: return null
+        if (current.status.terminal || progressChangedAt <= 0 || now <= progressChangedAt) return null
+        return (now - progressChangedAt).takeIf { it >= STALL_WARNING_MS }
+    }
+
+    fun withStatus(status: DashboardTask, readAt: Long = System.currentTimeMillis()): TaskDetailState {
         val message = status.statusMessage
         val history = if (status.source == DashboardTaskSource.ZHIHUISHU &&
             message != null && message != messages.lastOrNull()?.message
@@ -39,7 +53,18 @@ internal data class TaskDetailState(
         } else {
             messages
         }
-        return TaskDetailState(task = status, messages = history)
+        val previous = task
+        val moved = previous == null || previous.progress != status.progress || previous.status != status.status
+        return TaskDetailState(
+            task = status,
+            messages = history,
+            lastQueriedAt = readAt,
+            progressChangedAt = when {
+                progressChangedAt <= 0 -> readAt
+                moved -> readAt
+                else -> progressChangedAt
+            },
+        )
     }
 }
 

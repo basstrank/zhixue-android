@@ -32,6 +32,29 @@ class UpdateApiTest {
     }
 
     @Test
+    fun rejects200ResponsesThatDoNotDeclareTheirAvailability() {
+        assertThrows(IOException::class.java) {
+            parseUpdateResponse(JSONObject().put("latest", JSONObject().put("versionCode", 15)), 14)
+        }
+        assertThrows(IOException::class.java) {
+            parseUpdateResponse(JSONObject().put("update_available", true), 14)
+        }
+    }
+
+    @Test
+    fun aNoUpdateResponseStillCarriesTheServerInterval() {
+        val parsed = parseUpdateResponse(
+            response()
+                .put("update_available", false)
+                .put("policy", JSONObject().put("checkIntervalHours", 6)),
+            14,
+        )
+
+        assertNull(parsed.offer)
+        assertEquals(6, parsed.intervalHours)
+    }
+
+    @Test
     fun rejectsMalformedShaAndUntrustedDownloadAddresses() {
         val malformed = response()
         malformed.getJSONObject("latest").put("sha256", "0")

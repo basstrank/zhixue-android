@@ -112,11 +112,14 @@ class AccountServicesApi(private val api: StudyApi, private val token: String) {
     ) {
         val trimmedContent = content.trim()
         val trimmedSuggestion = suggestion.trim()
-        require(trimmedContent.isNotEmpty() && trimmedContent.length <= FEEDBACK_MAX_TEXT)
-        require(trimmedSuggestion.length <= FEEDBACK_MAX_TEXT)
-        require(images.size <= FEEDBACK_MAX_IMAGES && images.all {
-            it.mimeType in feedbackImageTypes && it.bytes.size in 1..FEEDBACK_MAX_IMAGE_BYTES
-        })
+        // Validation failures are reported as API problems, not thrown as IllegalArgumentExceptions:
+        // the caller runs in a view-model coroutine where only StudyApiException is handled.
+        if (trimmedContent.isEmpty() || trimmedContent.length > FEEDBACK_MAX_TEXT ||
+            trimmedSuggestion.length > FEEDBACK_MAX_TEXT || images.any { it.mimeType !in feedbackImageTypes }
+        ) throw StudyApiException(ApiProblem.REJECTED)
+        if (images.size > FEEDBACK_MAX_IMAGES || images.any { it.bytes.size !in 1..FEEDBACK_MAX_IMAGE_BYTES }) {
+            throw StudyApiException(ApiProblem.REQUEST_TOO_LARGE)
+        }
         val body = withContext(Dispatchers.Default) {
             JSONObject().put("content", trimmedContent)
                 .put("suggestion", trimmedSuggestion.takeIf(String::isNotEmpty) ?: JSONObject.NULL)

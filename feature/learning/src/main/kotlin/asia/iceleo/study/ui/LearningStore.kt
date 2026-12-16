@@ -79,7 +79,8 @@ class LearningStore(
             (!force && state.catalog(platform) != LoadState.Idle)
         ) return
 
-        publish(state.withCatalog(platform, LoadState.Loading))
+        // Keep an existing list on screen while a refresh runs; only the first load shows a spinner.
+        if (state.catalog(platform) !is LoadState.Ready) publish(state.withCatalog(platform, LoadState.Loading))
         catalogRequests[platform] = scope.launch {
             var cachedAt: Long? = null
             loadAuthenticated({
@@ -131,10 +132,6 @@ class LearningStore(
         if (!active || chaoxingPendingRequest?.isActive == true ||
             (!force && state.chaoxingPendingAttendance != LoadState.Idle)
         ) return
-        val pending = state.attendanceSubmission?.takeIf {
-            it.unconfirmed && it.page == LearningPage.CHAOXING_ATTENDANCE &&
-                (it.target as? AttendanceTarget.Chaoxing)?.chat == null
-        }
         if (state.chaoxingPendingAttendance !is LoadState.Ready) {
             publish(state.copy(chaoxingPendingAttendance = LoadState.Loading))
         }
@@ -144,17 +141,18 @@ class LearningStore(
                 platform = LearningPlatform.CHAOXING,
             ) { result ->
                 state.copy(chaoxingPendingAttendance = result)
-                    .reconcileAttendance(pending, (result as? LoadState.Ready)?.value)
+                    .reconcileAttendance(
+                        (result as? LoadState.Ready)?.value,
+                        LearningPage.CHAOXING_ATTENDANCE,
+                        null,
+                        chat = false,
+                    )
             }
         }
     }
 
     fun loadChaoxingChatAttendance() {
         if (!active || chaoxingChatRequest?.isActive == true) return
-        val pending = state.attendanceSubmission?.takeIf {
-            it.unconfirmed && it.page == LearningPage.CHAOXING_ATTENDANCE &&
-                (it.target as? AttendanceTarget.Chaoxing)?.chat != null
-        }
         if (state.chaoxingChatAttendance !is LoadState.Ready) {
             publish(state.copy(chaoxingChatAttendance = LoadState.Loading))
         }
@@ -164,7 +162,12 @@ class LearningStore(
                 platform = LearningPlatform.CHAOXING,
             ) { result ->
                 state.copy(chaoxingChatAttendance = result)
-                    .reconcileAttendance(pending, (result as? LoadState.Ready)?.value)
+                    .reconcileAttendance(
+                        (result as? LoadState.Ready)?.value,
+                        LearningPage.CHAOXING_ATTENDANCE,
+                        null,
+                        chat = true,
+                    )
             }
         }
     }
@@ -178,8 +181,6 @@ class LearningStore(
         proof: AttendanceProof = AttendanceProof.None,
     ): Boolean {
         if (!active || attendanceSubmissionRequest?.isActive == true || !page.attendance) return false
-        val previous = state.attendanceSubmission
-        if (previous?.page == page && previous.courseKey == courseKey && previous.blocks(target)) return false
         val course = courseKey?.let { state.course(page.platform, it)?.icveCourse }
         val entries = if (page == LearningPage.CHAOXING_ATTENDANCE) {
             val activities = if ((target as? AttendanceTarget.Chaoxing)?.chat != null) {
@@ -190,9 +191,21 @@ class LearningStore(
             val detail = state.detail?.takeIf { it.page == page && it.courseKey == courseKey }
             ((detail?.content as? LoadState.Ready)?.value as? CourseContent.Attendance)?.entries
         }
-        if (entries?.any { it.status == AttendanceStatus.NOT_SIGNED && it.target == target } != true) return false
-        val submission = AttendanceSubmission(page, courseKey, target, LoadState.Loading)
-        publish(state.copy(attendanceSubmission = submission))
+        val entry = entries?.firstOrNull { it.status == AttendanceStatus.NOT_SIGNED && it.target == target }
+            ?: return false
+        // Another attempt on the same activity, in flight or with an unknown outcome, must not be
+        // repeated even when a different activity was submitted in between.
+        val key = AttendanceKey(page, courseKey, target, entry.activityKey)
+        if (state.pendingAttendance.containsKey(key) || state.blocksAttendance(target, entry.activityKey)) {
+            return false
+        }
+        val submission = AttendanceSubmission(page, courseKey, target, LoadState.Loading, entry.activityKey)
+        publish(
+            state.copy(
+                attendanceSubmission = submission,
+                pendingAttendance = state.pendingAttendance + (key to submission),
+            ),
+        )
         attendanceSubmissionRequest = scope.launch {
             loadAuthenticated({
                 val token = session.accessToken
@@ -203,22 +216,30 @@ class LearningStore(
                     )
                 }
             }) { result ->
-                if (state.attendanceSubmission !== submission) return@loadAuthenticated state
+                if (state.pendingAttendance[key] !== submission) return@loadAuthenticated state
                 val display = if (result is LoadState.Failed && submission.copy(result = result).blocks(target)) {
                     result.copy(message = "暂未确认签到结果，请先刷新待签到和签到记录。")
                 } else result
-                state.copy(attendanceSubmission = submission.copy(result = display))
+                val settled = submission.copy(result = display)
+                // Only an attempt with an unknown outcome keeps blocking. A confirmed result, whether
+                // signed or rejected, releases the activity for a later, explicit retry.
+                val unresolved = settled.result == LoadState.Loading || settled.unconfirmed
+                state.copy(
+                    attendanceSubmission = settled,
+                    pendingAttendance = if (unresolved) {
+                        state.pendingAttendance + (key to settled)
+                    } else {
+                        state.pendingAttendance - key
+                    },
+                )
             }
-            if (!active || state.attendanceSubmission == null) return@launch
+            if (!active) return@launch
             if (page == LearningPage.CHAOXING_ATTENDANCE) {
                 loadChaoxingAttendance(force = true)
-                // Refresh the matching activity list for confirmed and unconfirmed results alike so
-                // the user can compare it with the records. Reconcile only clears on a signed entry.
-                val settled = state.attendanceSubmission
-                if (settled != null && (settled.result is LoadState.Ready || settled.unconfirmed)) {
-                    if ((target as? AttendanceTarget.Chaoxing)?.chat != null) loadChaoxingChatAttendance()
-                    else loadChaoxingPendingAttendance(force = true)
-                }
+                // Refresh the matching activity list so the user can compare it with the records.
+                // Reconcile only clears a submission once the platform reports it as signed.
+                if ((target as? AttendanceTarget.Chaoxing)?.chat != null) loadChaoxingChatAttendance()
+                else loadChaoxingPendingAttendance(force = true)
             }
             if (page == LearningPage.ICVE_ATTENDANCE && courseKey != null) {
                 val detail = state.detail
@@ -228,12 +249,22 @@ class LearningStore(
         return true
     }
 
-    /** Releases an unconfirmed submission once the user has checked the platform attendance records. */
-    fun dismissAttendanceSubmission() {
+    /**
+     * Releases unconfirmed submissions once the user has checked the platform records. Passing the
+     * activity keeps the decision local to that row; omitting it clears every unresolved activity.
+     */
+    fun dismissAttendanceSubmission(target: AttendanceTarget? = null) {
         if (!active || attendanceSubmissionRequest?.isActive == true) return
-        val submission = state.attendanceSubmission ?: return
-        if (!submission.unconfirmed) return
-        publish(state.copy(attendanceSubmission = null))
+        val unresolved = state.pendingAttendance.filterValues {
+            it.unconfirmed && (target == null || it.target == target)
+        }
+        if (unresolved.isEmpty()) return
+        publish(
+            state.copy(
+                pendingAttendance = state.pendingAttendance - unresolved.keys,
+                attendanceSubmission = state.attendanceSubmission?.takeIf { it.key !in unresolved },
+            ),
+        )
     }
 
     fun resetPlatformLogin() {
@@ -293,9 +324,6 @@ class LearningStore(
         val loading = CourseDetail(page, key, LoadState.Loading)
         if (courseRequest?.isActive == true && state.detail == loading) return
         courseRequest?.cancel()
-        val pending = state.attendanceSubmission?.takeIf {
-            page.attendance && it.unconfirmed && it.page == page && it.courseKey == key
-        }
         val visibleDetail = state.detail?.takeIf {
             page.attendance && it.page == page && it.courseKey == key && it.content is LoadState.Ready
         }
@@ -314,7 +342,8 @@ class LearningStore(
                 platform = page.platform,
             ) { result ->
                 val entries = ((result as? LoadState.Ready)?.value as? CourseContent.Attendance)?.entries
-                state.copy(detail = loading.copy(content = result)).reconcileAttendance(pending, entries)
+                state.copy(detail = loading.copy(content = result))
+                    .reconcileAttendance(entries, page, key)
             }
         }
     }
@@ -342,6 +371,7 @@ class LearningStore(
             chaoxingChatAttendance = if (platform == LearningPlatform.CHAOXING) denied ?: LoadState.Idle
                 else state.chaoxingChatAttendance,
             attendanceSubmission = state.attendanceSubmission?.takeUnless { it.page.platform == platform },
+            pendingAttendance = state.pendingAttendance.filterValues { it.page.platform != platform },
             detail = if (detail?.page?.platform == platform) denied?.let { detail.copy(content = it) } else detail,
         )
         publish(reset)

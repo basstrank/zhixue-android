@@ -21,6 +21,7 @@ import dagger.hilt.android.lifecycle.HiltViewModel
 import javax.inject.Inject
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -66,7 +67,7 @@ internal class StudyViewModel @Inject constructor(
     }
 
     private suspend fun activate(email: String, session: StudySession, saved: Boolean) {
-        val (receipts, receiptsError) = restoreReceipts(session)
+        val restored = restoreReceipts(session)
         wallet = WalletStore(viewModelScope, api, session, ::expireSession) { next ->
             if (isActiveSession(session)) updateSignedIn {
                 it.copy(balance = next.balance, wallet = next.wallet, recharge = next.recharge)
@@ -78,35 +79,42 @@ internal class StudyViewModel @Inject constructor(
             if (isActiveSession(session)) updateSignedIn { it.copy(learning = next) }
         }
         mutableState.value = SessionState.SignedIn(
-            email, session, sessionSaved = saved, courseTaskReceipts = receipts, receiptsError = receiptsError,
+            email, session, sessionSaved = saved,
+            courseTaskReceipts = restored.attempts, confirmedTaskIds = restored.confirmed,
+            receiptsError = restored.error,
         )
         refreshBalance()
     }
 
+    private data class RestoredReceipts(
+        val attempts: Map<CourseTaskKey, LoadState<String>> = emptyMap(),
+        val confirmed: Map<CourseTaskKey, String> = emptyMap(),
+        val error: String? = null,
+    )
+
     /**
-     * Reads the receipts remembered for [session]. A pending marker becomes an unconfirmed result so
-     * the user reviews the platform task list; a confirmed id stays openable. A read failure is
-     * reported separately so the page can offer a retry instead of silently showing no tasks.
+     * Reads the receipts remembered for [session]. The last confirmed task id is reported separately
+     * from the current attempt: a pending marker becomes an unconfirmed result while the previous
+     * task stays openable. A read failure is reported so the page can offer a retry.
      */
-    private suspend fun restoreReceipts(
-        session: StudySession,
-    ): Pair<Map<CourseTaskKey, LoadState<String>>, String?> = try {
-        val restored = tasks.restore(session).mapNotNull { receipt ->
+    private suspend fun restoreReceipts(session: StudySession): RestoredReceipts = try {
+        val attempts = mutableMapOf<CourseTaskKey, LoadState<String>>()
+        val confirmed = mutableMapOf<CourseTaskKey, String>()
+        tasks.restore(session).forEach { receipt ->
             val key = CourseTaskKey(receipt.page, receipt.course)
-            val confirmed = receipt.taskId
-            val result = when {
-                receipt.pending -> LoadState.Failed(
+            val taskId = receipt.taskId
+            if (taskId != null) confirmed[key] = taskId
+            when {
+                receipt.pending -> attempts[key] = LoadState.Failed(
                     ApiProblem.COURSE_TASK_UNCONFIRMED.message,
                     ApiProblem.COURSE_TASK_UNCONFIRMED,
                 )
-                confirmed != null -> LoadState.Ready(confirmed)
-                else -> null
+                taskId != null -> attempts[key] = LoadState.Ready(taskId)
             }
-            result?.let { key to it }
-        }.toMap()
-        restored to null
+        }
+        RestoredReceipts(attempts, confirmed, null)
     } catch (error: StudyApiException) {
-        emptyMap<CourseTaskKey, LoadState<String>>() to error.message
+        RestoredReceipts(error = error.message)
     }
 
     fun signIn(email: String, password: String) {
@@ -181,10 +189,14 @@ internal class StudyViewModel @Inject constructor(
     fun retryCourseTaskReceipts() {
         val current = signedIn ?: return
         viewModelScope.launch {
-            val (restored, error) = restoreReceipts(current.session)
+            val restored = restoreReceipts(current.session)
             updateSignedIn { state ->
                 if (state.session !== current.session) state
-                else state.copy(courseTaskReceipts = state.courseTaskReceipts + restored, receiptsError = error)
+                else state.copy(
+                    courseTaskReceipts = state.courseTaskReceipts + restored.attempts,
+                    confirmedTaskIds = state.confirmedTaskIds + restored.confirmed,
+                    receiptsError = restored.error,
+                )
             }
         }
     }
@@ -226,25 +238,40 @@ internal class StudyViewModel @Inject constructor(
         proof: AttendanceProof = AttendanceProof.None,
     ): Boolean = learning?.submitAttendance(page, courseKey, target, username, password, proof) == true
 
-    /** Releases an unconfirmed attendance submission after the user checked the platform records. */
-    fun dismissAttendanceSubmission() {
-        learning?.dismissAttendanceSubmission()
+    /** Releases unconfirmed attendance submissions after the user checked the platform records. */
+    fun dismissAttendanceSubmission(target: AttendanceTarget? = null) {
+        learning?.dismissAttendanceSubmission(target)
     }
+
+    /** True while the activity still has an in-flight or unconfirmed submission. */
+    fun blocksAttendance(target: AttendanceTarget): Boolean =
+        signedIn?.learning?.blocksAttendance(target) == true
 
     fun loadDashboardTasks() {
         val current = mutableState.value as? SessionState.SignedIn ?: return
         if (dashboardRequest?.isActive == true) return
 
-        updateSignedIn {
-            it.copy(dashboardTasks = DashboardTaskSource.entries.associateWith { LoadState.Loading })
+        updateSignedIn { state ->
+            // Keep every group that already loaded: a refresh must not blank the list the user is
+            // reading. Groups without data show their own loading state.
+            val next = DashboardTaskSource.entries.associateWith { source ->
+                state.dashboardTasks[source]?.takeIf { it is LoadState.Ready } ?: LoadState.Loading
+            }
+            state.copy(dashboardTasks = next, dashboardRefreshing = true)
         }
         dashboardRequest = viewModelScope.launch {
-            DashboardTaskSource.entries.forEach { source ->
-                launch {
-                    loadAuthenticated({ api.dashboardTasks(current.session.accessToken, source) }) { state, tasks ->
-                        state.copy(dashboardTasks = state.dashboardTasks + (source to tasks))
+            try {
+                coroutineScope {
+                    DashboardTaskSource.entries.forEach { source ->
+                        launch {
+                            loadAuthenticated({ api.dashboardTasks(current.session.accessToken, source) }) { state, tasks ->
+                                state.copy(dashboardTasks = state.dashboardTasks + (source to tasks))
+                            }
+                        }
                     }
                 }
+            } finally {
+                updateSignedIn { state -> state.copy(dashboardRefreshing = false) }
             }
         }
     }
@@ -272,7 +299,14 @@ internal class StudyViewModel @Inject constructor(
             loadAuthenticated({
                 tasks.start(current.session, key.page, key.courseKey, courseId, options)
             }) { state, result ->
-                state.copy(courseTaskReceipts = state.courseTaskReceipts + (key to result))
+                // A confirmed id is kept even when the attempt later fails or the write did not
+                // persist, so the previous task stays reachable through its own entry point.
+                val confirmed = if (result is LoadState.Ready) {
+                    state.confirmedTaskIds + (key to result.value)
+                } else {
+                    state.confirmedTaskIds
+                }
+                state.copy(courseTaskReceipts = state.courseTaskReceipts + (key to result), confirmedTaskIds = confirmed)
             }
             if (!isActiveSession(current.session)) return@launch
             val failure = signedIn?.courseTaskReceipts?.get(key) as? LoadState.Failed
@@ -300,7 +334,14 @@ internal class StudyViewModel @Inject constructor(
                 }
             }
             if (isActiveSession(current.session)) updateSignedIn {
-                it.copy(courseTaskReceipts = it.courseTaskReceipts - key)
+                // Dismissing the attempt state never loses a task the server already created.
+                val confirmed = it.confirmedTaskIds[key]
+                val receipts = if (confirmed != null) {
+                    it.courseTaskReceipts + (key to LoadState.Ready(confirmed))
+                } else {
+                    it.courseTaskReceipts - key
+                }
+                it.copy(courseTaskReceipts = receipts)
             }
         }
     }
@@ -315,7 +356,10 @@ internal class StudyViewModel @Inject constructor(
         courseStopRequest = viewModelScope.launch {
             loadAuthenticated({ api.stopChaoxingTask(current.session.accessToken, taskId) }) { state, result ->
                 val display = if (result is LoadState.Failed &&
-                    result.problem in setOf(ApiProblem.NETWORK, ApiProblem.SERVER, ApiProblem.INVALID_RESPONSE)
+                    result.problem in setOf(
+                        ApiProblem.NETWORK, ApiProblem.SERVER, ApiProblem.INVALID_RESPONSE,
+                        ApiProblem.UNCONFIRMED_WRITE,
+                    )
                 ) result.copy(message = "暂未确认结束请求是否送达，请查看任务状态。") else result
                 state.copy(courseTaskStop = CourseTaskStop(taskId, display))
             }

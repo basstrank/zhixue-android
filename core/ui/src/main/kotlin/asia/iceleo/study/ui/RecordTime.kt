@@ -18,4 +18,19 @@ fun RecordTime(raw: String, label: String? = null) {
     )
 }
 
+/** Shows a local device timestamp, used for "when did we last ask the server". */
+@Composable
+fun DeviceRecordTime(epochMillis: Long, label: String? = null) {
+    if (epochMillis <= 0) return
+    val shown = java.time.Instant.ofEpochMilli(epochMillis)
+        .atZone(ZoneId.systemDefault())
+        .format(DeviceTimeFormat)
+    Text(
+        if (label == null) shown else "$label $shown",
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
+}
+
 private val RecordTimeFormat = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm")
+private val DeviceTimeFormat = DateTimeFormatter.ofPattern("HH:mm:ss")

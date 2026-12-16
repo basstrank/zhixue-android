@@ -81,10 +81,16 @@ abstract class StudyDatabase : RoomDatabase() {
     abstract fun receipts(): ReceiptDao
 }
 
-/** Adds the pending-attempt marker while keeping every previously confirmed task id. */
+/**
+ * Adds the pending-attempt marker while keeping every previously confirmed task id.
+ *
+ * A version 1 row without a task id recorded an attempt whose outcome was never confirmed, so it is
+ * backfilled as pending; leaving it at the default would let the same course be submitted again.
+ */
 val MIGRATION_1_2 = object : Migration(1, 2) {
     override fun migrate(db: SupportSQLiteDatabase) {
         db.execSQL("ALTER TABLE course_receipts ADD COLUMN pending INTEGER NOT NULL DEFAULT 0")
+        db.execSQL("UPDATE course_receipts SET pending = 1 WHERE taskId IS NULL")
     }
 }
 

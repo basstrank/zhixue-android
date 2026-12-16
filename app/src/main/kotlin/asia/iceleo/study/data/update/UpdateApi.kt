@@ -26,9 +26,12 @@ internal data class UpdateResponse(val offer: UpdateOffer?, val intervalHours: I
 internal fun parseUpdateResponse(json: JSONObject, installedCode: Long): UpdateResponse {
     val interval = json.optJSONObject("policy")?.optInt("checkIntervalHours", 24)
         ?.coerceIn(1, 168) ?: 24
-    val latest = json.optJSONObject("latest")
-    if (!json.optBoolean("update_available") || latest == null) return UpdateResponse(null, interval)
+    val available = json.opt("update_available")
+    if (available !is Boolean) throw IOException("Invalid update response")
+    if (!available) return UpdateResponse(null, interval)
+    val latest = json.optJSONObject("latest") ?: throw IOException("Missing update metadata")
     val code = latest.optLong("versionCode", 0)
+    if (code <= 0) throw IOException("Invalid update version")
     if (code <= installedCode) return UpdateResponse(null, interval)
     val sha256 = latest.optString("sha256")
     val url = latest.optString("downloadUrl")
@@ -38,14 +41,28 @@ internal fun parseUpdateResponse(json: JSONObject, installedCode: Long): UpdateR
         uri.rawUserInfo != null || uri.rawFragment != null || uri.rawQuery != null ||
         !apkPath.matches(uri.rawPath.orEmpty())
     ) throw IOException("Invalid update metadata")
-    val size = latest.optLong("sizeBytes", 0)
-    if (size > MAX_APK_BYTES) throw IOException("Update package exceeds the size limit")
+    val size = when (val raw = latest.opt("sizeBytes")) {
+        null, JSONObject.NULL -> 0L
+        is Number -> raw.toLong()
+        else -> throw IOException("Invalid update size")
+    }
+    if (size < 0 || size > MAX_APK_BYTES) throw IOException("Invalid update size")
+    val minSupported = when (val raw = latest.opt("minSupportedVersionCode")) {
+        null, JSONObject.NULL -> 0L
+        is Number -> raw.toLong()
+        else -> throw IOException("Invalid update metadata")
+    }
+    val force = when (val raw = json.opt("force")) {
+        null, JSONObject.NULL -> false
+        is Boolean -> raw
+        else -> throw IOException("Invalid update policy")
+    }
     return UpdateResponse(
         UpdateOffer(
             code, latest.optString("versionName").trim().take(80).ifBlank { code.toString() },
             size.takeIf { it > 0 }, sha256.lowercase(), url,
             latest.optString("changelog").take(12_000),
-            json.optBoolean("force") || installedCode < latest.optLong("minSupportedVersionCode", 0),
+            force || installedCode < minSupported,
         ),
         interval,
     )
@@ -55,8 +72,44 @@ internal fun UpdateOffer.toSavedJson(): JSONObject = JSONObject()
     .put("update_available", true)
     .put("force", required)
     .put("latest", JSONObject()
-        .put("versionCode", code).put("versionName", name).put("sizeBytes", size)
-        .put("sha256", sha256).put("downloadUrl", url).put("changelog", changelog))
+        .put("versionCode", code)
+        .put("versionName", name)
+        .put("sizeBytes", size)
+        .put("sha256", sha256)
+        .put("downloadUrl", url)
+        .put("changelog", changelog))
+
+/**
+ * Serializes a required offer together with the validity window its policy allows.
+ *
+ * Optional offers are not remembered: only a required update must keep blocking after a restart,
+ * and only for as long as the server's check interval says it is still current.
+ */
+internal fun storedRequiredPolicy(offer: UpdateOffer, intervalHours: Int, now: Long): String? =
+    if (!offer.required) {
+        null
+    } else {
+        JSONObject()
+            .put("offer", offer.toSavedJson())
+            .put("validUntil", now + intervalHours.coerceIn(1, 168) * 3_600_000L)
+            .toString()
+    }
+
+/**
+ * Reads a remembered forced-update policy.
+ *
+ * Returns null when it is missing, malformed, optional, already installed, or past its validity
+ * window. Callers drop the stored value in those cases so a withdrawn, superseded or expired policy
+ * can never keep blocking the app.
+ */
+internal fun readRequiredPolicy(raw: String?, installedCode: Long, now: Long): UpdateOffer? {
+    if (raw.isNullOrBlank()) return null
+    val record = runCatching { JSONObject(raw) }.getOrNull() ?: return null
+    if (record.optLong("validUntil", 0) <= now) return null
+    val savedOffer = record.optJSONObject("offer") ?: return null
+    val offer = runCatching { parseUpdateResponse(savedOffer, installedCode).offer }.getOrNull() ?: return null
+    return offer.takeIf { it.required && it.code > installedCode }
+}
 
 internal fun checkForUpdate(installedCode: Long, installId: String): UpdateResponse {
     val url = URL("https://$UPDATE_HOST/api/v1/app/update?platform=android&channel=self&versionCode=$installedCode&installId=$installId")
