@@ -36,7 +36,9 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 import androidx.core.content.edit
 import asia.iceleo.study.data.ApiProblem
+import asia.iceleo.study.data.CourseContent
 import asia.iceleo.study.data.CourseTaskOptions
+import asia.iceleo.study.data.CourseTaskRange
 import asia.iceleo.study.data.LearningPlatform
 
 @Composable
@@ -51,6 +53,7 @@ fun CourseTaskControls(
     openWallet: () -> Unit,
     /** Last task the server confirmed for this course, kept even after a failed attempt. */
     confirmedTaskId: String? = null,
+    lessons: CourseContent.Lessons? = null,
 ) {
     val context = LocalContext.current
     val preferences = remember(context, platform) {
@@ -69,10 +72,14 @@ fun CourseTaskControls(
     val failed = receipt as? LoadState.Failed
     val unconfirmed = failed?.problem == ApiProblem.COURSE_TASK_UNCONFIRMED
     var openOnSuccess by rememberSaveable(platform, courseId) { mutableStateOf(false) }
+    var startId by rememberSaveable(platform, courseId) { mutableStateOf<String?>(null) }
+    var endId by rememberSaveable(platform, courseId) { mutableStateOf<String?>(null) }
+    val range = CourseTaskRange(startId, endId)
+    val validRange = range.isFullCourse || lessons?.allowsRange(range) == true
     val scopeSummary = when (platform) {
         LearningPlatform.CHAOXING -> "任务处理视频和文档，可能消耗 R 点。章节测验请在学习通完成。"
-        LearningPlatform.ZHIHUISHU -> "学习范围为课程视频。任务可能消耗 R 点。"
-        LearningPlatform.ICVE -> "学习范围为视频、文档和图片。任务可能消耗 R 点。"
+        LearningPlatform.ZHIHUISHU -> "任务处理课程视频，可能消耗 R 点。"
+        LearningPlatform.ICVE -> "任务处理视频、文档和图片，可能消耗 R 点。"
     }
     LaunchedEffect(receipt) {
         if (!openOnSuccess) return@LaunchedEffect
@@ -92,6 +99,18 @@ fun CourseTaskControls(
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             SectionTitle("学习配置")
+            if (lessons != null && (lessons.taskChapters.isNotEmpty() || !range.isFullCourse)) {
+                CourseRangePicker(
+                    chapters = lessons.taskChapters,
+                    range = range,
+                    valid = validRange,
+                    enabled = enabled && !busy,
+                    onChange = {
+                        startId = it.startChapterId
+                        endId = it.endChapterId
+                    },
+                )
+            }
             if (speeds.isNotEmpty()) {
                 Text("播放速度", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -125,11 +144,11 @@ fun CourseTaskControls(
             }
             Text(scopeSummary, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             Button(
-                enabled = enabled && !busy && !unconfirmed,
+                enabled = enabled && validRange && !busy && !unconfirmed,
                 modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
                 onClick = {
                     openOnSuccess = true
-                    start(CourseTaskOptions(speed.toDouble(), emailNotify))
+                    start(CourseTaskOptions(speed.toDouble(), emailNotify, range))
                 },
             ) {
                 if (busy) {

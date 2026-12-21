@@ -122,7 +122,7 @@ class LearningStore(
                 val token = session.accessToken
                 api.verifyLearningSession(token, LearningPlatform.CHAOXING)
                 api.chaoxingAttendance(token)
-            }, LearningPlatform.CHAOXING) { result ->
+            }, LearningPlatform.CHAOXING, attendance = true) { result ->
                 state.copy(chaoxingAttendance = result)
             }
         }
@@ -139,6 +139,7 @@ class LearningStore(
             loadAuthenticated(
                 request = { api.chaoxingPendingAttendance(session.accessToken) },
                 platform = LearningPlatform.CHAOXING,
+                attendance = true,
             ) { result ->
                 state.copy(chaoxingPendingAttendance = result)
                     .reconcileAttendance(
@@ -160,6 +161,7 @@ class LearningStore(
             loadAuthenticated(
                 request = { api.chaoxingChatAttendance(session.accessToken) },
                 platform = LearningPlatform.CHAOXING,
+                attendance = true,
             ) { result ->
                 state.copy(chaoxingChatAttendance = result)
                     .reconcileAttendance(
@@ -272,20 +274,22 @@ class LearningStore(
         publish(state.copy(login = null))
     }
 
-    fun signInPlatform(platform: LearningPlatform, username: String, password: String) {
+    fun signInPlatform(platform: LearningPlatform, username: String, password: String, attendance: Boolean = false) {
         if (platformLoginRequest?.isActive == true || username.isBlank() || password.isEmpty()) return
-        authorizePlatform(platform) { token -> api.signInPlatform(token, platform, username.trim(), password) }
+        authorizePlatform(platform, attendance) { token ->
+            api.signInPlatform(token, platform, username.trim(), password, attendance)
+        }
     }
 
-    fun startQrLogin(platform: LearningPlatform) {
-        authorizePlatform(platform) { token ->
+    fun startQrLogin(platform: LearningPlatform, attendance: Boolean = false) {
+        authorizePlatform(platform, attendance) { token ->
             val authorized = withTimeoutOrNull(120_000) {
-                val qr = api.startQrLogin(token, platform)
+                val qr = api.startQrLogin(token, platform, attendance)
                 var image = qr.image
                 showQrCode(platform, image, scanned = false)
 
                 awaitLearningQrApproval(
-                    readStatus = { api.qrLoginStatus(token, platform, qr.id) },
+                    readStatus = { api.qrLoginStatus(token, platform, qr.id, attendance) },
                     onProgress = { update ->
                         image = update.image ?: image
                         showQrCode(platform, image, scanned = update.stage == LearningQrStage.SCANNED)
@@ -301,7 +305,7 @@ class LearningStore(
         publish(state.copy(login = PlatformLogin(platform, progress)))
     }
 
-    private fun authorizePlatform(platform: LearningPlatform, authorize: suspend (String) -> Unit) {
+    private fun authorizePlatform(platform: LearningPlatform, attendance: Boolean, authorize: suspend (String) -> Unit) {
         if (!active) return
         platformLoginRequest?.cancel()
         publish(state.copy(login = PlatformLogin(platform, LoadState.Loading)))
@@ -309,7 +313,7 @@ class LearningStore(
             loadAuthenticated(
                 request = {
                     platformLoginLock.withLock { authorize(session.accessToken) }
-                    invalidatePlatform(platform)
+                    invalidatePlatform(platform, attendance = attendance)
                     PlatformLoginResult.Authorized
                 },
             ) { result ->
@@ -348,30 +352,38 @@ class LearningStore(
         }
     }
 
-    suspend fun invalidatePlatform(platform: LearningPlatform, denied: LoadState.Failed? = null) {
+    suspend fun invalidatePlatform(
+        platform: LearningPlatform, denied: LoadState.Failed? = null, attendance: Boolean = false,
+    ) {
         if (!active) return
         val running = currentCoroutineContext()[Job]
         // Keep the request reporting the denial alive while discarding older reads.
-        catalogRequests[platform]?.takeUnless { it === running }?.cancel()
-        if (platform == LearningPlatform.CHAOXING) {
+        if (platform == LearningPlatform.CHAOXING && attendance) {
             chaoxingAttendanceRequest?.takeUnless { it === running }?.cancel()
             chaoxingPendingRequest?.takeUnless { it === running }?.cancel()
             chaoxingChatRequest?.takeUnless { it === running }?.cancel()
+            publish(state.copy(
+                chaoxingAttendance = denied ?: LoadState.Idle,
+                chaoxingPendingAttendance = denied ?: LoadState.Idle,
+                chaoxingChatAttendance = denied ?: LoadState.Idle,
+                attendanceSubmission = state.attendanceSubmission?.takeUnless { it.page.platform == platform },
+                pendingAttendance = state.pendingAttendance.filterValues { it.page.platform != platform },
+            ))
+            return
         }
+        catalogRequests[platform]?.takeUnless { it === running }?.cancel()
         val detail = state.detail
         if (detail?.page?.platform == platform) courseRequest?.takeUnless { it === running }?.cancel()
         invalidatedCatalogCaches.add(platform)
         val reset = state.copy(
             catalogs = if (denied == null) state.catalogs - platform else state.catalogs + (platform to denied),
             cachedCatalogs = state.cachedCatalogs - platform,
-            chaoxingAttendance = if (platform == LearningPlatform.CHAOXING) denied ?: LoadState.Idle
-                else state.chaoxingAttendance,
-            chaoxingPendingAttendance = if (platform == LearningPlatform.CHAOXING) denied ?: LoadState.Idle
-                else state.chaoxingPendingAttendance,
-            chaoxingChatAttendance = if (platform == LearningPlatform.CHAOXING) denied ?: LoadState.Idle
-                else state.chaoxingChatAttendance,
-            attendanceSubmission = state.attendanceSubmission?.takeUnless { it.page.platform == platform },
-            pendingAttendance = state.pendingAttendance.filterValues { it.page.platform != platform },
+            attendanceSubmission = state.attendanceSubmission?.takeUnless {
+                platform != LearningPlatform.CHAOXING && it.page.platform == platform
+            },
+            pendingAttendance = state.pendingAttendance.filterValues {
+                platform == LearningPlatform.CHAOXING || it.page.platform != platform
+            },
             detail = if (detail?.page?.platform == platform) denied?.let { detail.copy(content = it) } else detail,
         )
         publish(reset)
@@ -383,6 +395,7 @@ class LearningStore(
     private suspend fun <T> loadAuthenticated(
         request: suspend () -> T,
         platform: LearningPlatform? = null,
+        attendance: Boolean = false,
         apply: (LoadState<T>) -> LearningState,
     ) {
         if (!active) return
@@ -397,7 +410,7 @@ class LearningStore(
             }
             val failed = LoadState.Failed(exception.message, exception.problem)
             if (platform != null && exception.problem == ApiProblem.PLATFORM_LOGIN_REQUIRED) {
-                invalidatePlatform(platform, failed)
+                invalidatePlatform(platform, failed, attendance)
                 return
             }
             failed

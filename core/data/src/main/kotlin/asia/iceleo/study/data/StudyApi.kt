@@ -121,13 +121,17 @@ class StudyApi(
         return response
     }
 
-    suspend fun signInPlatform(token: String, platform: LearningPlatform, username: String, password: String) {
+    suspend fun signInPlatform(
+        token: String, platform: LearningPlatform, username: String, password: String, attendance: Boolean = false,
+    ) {
+        val courseLogin = platform == LearningPlatform.CHAOXING && !attendance
         val path = when (platform) {
-            LearningPlatform.CHAOXING -> "/chaoxing/login"
+            LearningPlatform.CHAOXING -> if (courseLogin) "/course/login" else "/chaoxing/login"
             LearningPlatform.ZHIHUISHU -> "/course/zhihuishu/password-login"
             LearningPlatform.ICVE -> throw StudyApiException(ApiProblem.LEARNING_UNAVAILABLE)
         }
         val credentials = JSONObject().put("username", username).put("password", password)
+        if (courseLogin) credentials.put("platform", "chaoxing")
         val response = try {
             authorizationRequest(path, token, body = credentials)
         } catch (error: StudyApiException) {
@@ -141,26 +145,29 @@ class StudyApi(
         if (results.any(JSONObject::rejectedPlatformLogin)) {
             throw StudyApiException(ApiProblem.PLATFORM_LOGIN_FAILED)
         }
-        if (results.none(JSONObject::confirmedPlatformLogin)) {
+        if (results.none(JSONObject::confirmedPlatformLogin) && !(courseLogin && response.opt("status") == "success")) {
             throw StudyApiException(ApiProblem.INVALID_RESPONSE)
         }
     }
 
-    suspend fun startQrLogin(token: String, platform: LearningPlatform): LearningQrSession =
+    suspend fun startQrLogin(token: String, platform: LearningPlatform, attendance: Boolean = false): LearningQrSession =
         when (platform) {
             LearningPlatform.ZHIHUISHU -> authorizationRequest("/course/zhihuishu/qr-login", token, post = true)
                 .readLearningQrSession("session_id")
             LearningPlatform.ICVE -> authorizationRequest("/icve/qrcode", token).readLearningQrSession("scene_id")
-            LearningPlatform.CHAOXING -> authorizationRequest("/chaoxing/qr-login", token, post = true)
-                .readLearningQrSession("session_id")
+            LearningPlatform.CHAOXING -> authorizationRequest(
+                if (attendance) "/chaoxing/qr-login" else "/course/qr-login", token, post = true,
+            ).readLearningQrSession("session_id")
         }
 
-    suspend fun qrLoginStatus(token: String, platform: LearningPlatform, sessionId: String): LearningQrUpdate {
+    suspend fun qrLoginStatus(
+        token: String, platform: LearningPlatform, sessionId: String, attendance: Boolean = false,
+    ): LearningQrUpdate {
         val encoded = encodeParameter(sessionId)
         val path = when (platform) {
             LearningPlatform.ZHIHUISHU -> "/course/zhihuishu/login-status/$encoded"
             LearningPlatform.ICVE -> "/icve/qrcode/status/$encoded"
-            LearningPlatform.CHAOXING -> "/chaoxing/login-status/$encoded"
+            LearningPlatform.CHAOXING -> if (attendance) "/chaoxing/login-status/$encoded" else "/course/login-status/$encoded"
         }
         return try {
             authorizationRequest(path, token).readLearningQrUpdate(platform)
@@ -270,27 +277,42 @@ class StudyApi(
 
     suspend fun startChaoxingTask(token: String, courseId: String, options: CourseTaskOptions): String {
         if (courseId.isBlank() || options.speed !in 1.0..2.0) throw StudyApiException(ApiProblem.COURSE_TASK_INVALID)
+        val range = options.range
+        range.validateIds(LearningPlatform.CHAOXING)
+        val useRangeEndpoint = range.startChapterId != null
+        val limits = JSONObject()
+        if (!useRangeEndpoint && range.endChapterId != null) limits.put(courseId, range.endChapterId)
         val body = JSONObject()
             .put("platform", "chaoxing")
             .put("username", "")
             .put("password", "")
             .put("course_ids", JSONArray().put(courseId))
-            .put("chapter_limits", JSONObject())
+            .put("chapter_limits", limits)
             .put("speed", options.speed)
             .put("concurrency", 1)
             .put("unopened_strategy", "retry")
             .put("answer_source", "none")
             .put("tiku_config", JSONObject().put("coverage_threshold", 0.9).put("submit_mode", "save"))
             .put("email_notify", options.emailNotify)
-        return startCourseTask("/course/start", token, body)
+        return if (useRangeEndpoint) {
+            startRangeTask("/course/range/start", token, body.putCourseTaskRange(range))
+        } else {
+            startCourseTask("/course/start", token, body)
+        }
     }
 
     suspend fun startZhihuishuTask(token: String, courseId: String, options: CourseTaskOptions): String {
         if (courseId.isBlank() || options.speed !in 0.5..2.0) throw StudyApiException(ApiProblem.COURSE_TASK_INVALID)
+        val range = options.range
+        range.validateIds(LearningPlatform.ZHIHUISHU)
         val body = JSONObject().put("course_id", courseId)
             .put("speed", options.speed)
             .put("auto_answer", false)
             .put("email_notify", options.emailNotify)
+            .putCourseTaskRange(range)
+        if (range.startChapterId != null) {
+            return startRangeTask("/course/zhihuishu/range/start", token, body)
+        }
         return try {
             startCourseTask("/course/zhihuishu/tasks/course", token, body)
         } catch (error: StudyApiException) {
@@ -299,13 +321,34 @@ class StudyApi(
         }
     }
 
-    suspend fun startIcveTask(token: String, courseId: String, emailNotify: Boolean): String {
+    suspend fun startIcveTask(
+        token: String,
+        courseId: String,
+        emailNotify: Boolean,
+        range: CourseTaskRange = CourseTaskRange(),
+    ): String {
         if (courseId.isBlank()) throw StudyApiException(ApiProblem.COURSE_TASK_INVALID)
+        range.validateIds(LearningPlatform.ICVE)
         val body = JSONObject().put("course_ids", JSONArray().put(courseId))
             .put("speed_type", "progress")
             .put("answer_source", "none")
             .put("email_notify", emailNotify)
-        return startCourseTask("/icve/start", token, body)
+        return if (!range.isFullCourse) {
+            startRangeTask("/icve/range/start", token, body.putCourseTaskRange(range))
+        } else {
+            startCourseTask("/icve/start", token, body)
+        }
+    }
+
+    // Older servers silently ignore unknown JSON fields. Never retry a range as a full course.
+    private suspend fun startRangeTask(path: String, token: String, body: JSONObject): String = try {
+        startCourseTask(path, token, body)
+    } catch (error: StudyApiException) {
+        if (error.problem != ApiProblem.REJECTED || error.httpStatus !in setOf(404, 405)) throw error
+        throw StudyApiException(
+            ApiProblem.COURSE_TASK_INVALID, error.httpStatus,
+            "当前服务暂不支持此学习范围，任务未创建。",
+        )
     }
 
     private suspend fun startCourseTask(path: String, token: String, body: JSONObject): String {
@@ -341,7 +384,8 @@ class StudyApi(
 
     suspend fun verifyLearningSession(token: String, platform: LearningPlatform) {
         val path = when (platform) {
-            LearningPlatform.CHAOXING -> platform.catalogPath
+            // Attendance checks run on the pinned sign-in node. Catalogs use the course node.
+            LearningPlatform.CHAOXING -> "/chaoxing/courses"
             LearningPlatform.ZHIHUISHU -> "/course/zhihuishu/status"
             LearningPlatform.ICVE -> "/icve/status"
         }
@@ -378,7 +422,16 @@ class StudyApi(
                 "/icve/chapters?${icve.query}&course_type=${encodeParameter(icve.type)}"
             }
         }
-        return readLessons(learningRequest(path, token), platform)
+        val entries = readLessons(learningRequest(path, token), platform)
+        if (platform != LearningPlatform.ZHIHUISHU || entries.any { it.section != null }) return entries
+        // Some deployments return just the catalog record from /courses/{id}.
+        return try {
+            val videos = learningRequest("/course/zhihuishu/videos/${encodeParameter(key)}", token)
+            readZhihuishuVideos(videos).ifEmpty { entries }
+        } catch (error: StudyApiException) {
+            if (error.problem != ApiProblem.REJECTED || error.httpStatus !in setOf(404, 405)) throw error
+            entries
+        }
     }
 
     suspend fun chaoxingAttendance(token: String): List<AttendanceEntry> =
@@ -579,7 +632,29 @@ private fun taskPathSegment(id: String): String {
 private fun attendanceMessage(message: String?, signed: Boolean): String =
     message?.take(200) ?: if (signed) "签到成功" else "签到未成功，请核对活动状态。"
 
-data class CourseTaskOptions(val speed: Double = 1.0, val emailNotify: Boolean = true)
+data class CourseTaskOptions(
+    val speed: Double = 1.0,
+    val emailNotify: Boolean = true,
+    val range: CourseTaskRange = CourseTaskRange(),
+)
+
+data class CourseTaskRange(val startChapterId: String? = null, val endChapterId: String? = null) {
+    val isFullCourse: Boolean get() = startChapterId == null && endChapterId == null
+
+    internal fun validateIds(platform: LearningPlatform) {
+        listOfNotNull(startChapterId, endChapterId).forEach { id ->
+            if (id.isBlank() || id != id.trim() || id.length > platform.maxTaskChapterIdLength) {
+                throw StudyApiException(ApiProblem.COURSE_TASK_INVALID)
+            }
+        }
+    }
+}
+
+internal val LearningPlatform.maxTaskChapterIdLength: Int
+    get() = if (this == LearningPlatform.CHAOXING) 64 else 128
+
+private fun JSONObject.putCourseTaskRange(range: CourseTaskRange): JSONObject =
+    put("start_chapter_id", range.startChapterId).put("end_chapter_id", range.endChapterId)
 
 internal fun parseStudySession(payload: Any): StudySession {
     val response = payload as? JSONObject ?: throw StudyApiException(ApiProblem.INVALID_RESPONSE)

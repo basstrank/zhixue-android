@@ -17,6 +17,7 @@ import asia.iceleo.study.ui.StudyApp
 import asia.iceleo.study.ui.VaultPasswordClipboard
 import asia.iceleo.study.ui.ZhixueTheme
 import asia.iceleo.study.ui.update.AppUpdate
+import asia.iceleo.study.ui.update.InstalledUpdateAnnouncement
 import asia.iceleo.study.ui.update.UpdateViewModel
 import dagger.hilt.android.AndroidEntryPoint
 
@@ -35,6 +36,7 @@ class MainActivity : ComponentActivity() {
             val appearance by settings.appearance.collectAsStateWithLifecycle()
             ZhixueTheme(appearance) {
                 val updates: UpdateViewModel = viewModel()
+                val updateState by updates.state.collectAsStateWithLifecycle()
                 // Cold start, returning to the foreground and signing in all funnel through check();
                 // the stored interval and snooze window decide whether a request is actually made.
                 LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { updates.check() }
@@ -50,8 +52,11 @@ class MainActivity : ComponentActivity() {
                     changeAppearance = settings::select,
                     checkForUpdate = { updates.check(manual = true) },
                     onSignedIn = { updates.check() },
+                    dashboardOverlay = {
+                        if (!updateState.hasDialog) InstalledUpdateAnnouncement()
+                    },
                 )
-                AppUpdate(updates, this)
+                AppUpdate(updateState, updates, this)
             }
         }
     }

@@ -55,6 +55,7 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import asia.iceleo.study.data.ApiProblem
+import asia.iceleo.study.data.CourseContent
 import asia.iceleo.study.data.DashboardTaskSource
 import asia.iceleo.study.data.LearningPage
 import asia.iceleo.study.data.LearningPlatform
@@ -88,6 +89,7 @@ internal fun StudyApp(
     model: StudyViewModel = viewModel(),
     checkForUpdate: (() -> Unit)? = null,
     onSignedIn: () -> Unit = {},
+    dashboardOverlay: @Composable () -> Unit = {},
 ) {
     val state by model.state.collectAsStateWithLifecycle()
     val snackbar = remember { SnackbarHostState() }
@@ -165,7 +167,7 @@ internal fun StudyApp(
                 )
                 if (result == SnackbarResult.ActionPerformed) model.retryCourseTaskReceipts()
             }
-            SignedInApp(current, model, snackbar, appearance, changeAppearance, checkForUpdate)
+            SignedInApp(current, model, snackbar, appearance, changeAppearance, checkForUpdate, dashboardOverlay)
         }
     }
 }
@@ -179,6 +181,7 @@ internal fun SignedInApp(
     appearance: StudyAppearance,
     changeAppearance: (StudyAppearance) -> Unit,
     checkForUpdate: (() -> Unit)? = null,
+    dashboardOverlay: @Composable () -> Unit = {},
 ) {
     val nav = rememberNavController()
     val scope = rememberCoroutineScope()
@@ -350,6 +353,7 @@ internal fun SignedInApp(
                         task.id?.let { openTask(task.source, it) }
                     },
                 )
+                if (activeEntry?.destination?.route == MainTab.DASHBOARD.route) dashboardOverlay()
             }
             composable(COURSE_TASK_HISTORY) { destination ->
                 val source = DashboardTaskSource.entries.firstOrNull {
@@ -467,6 +471,9 @@ internal fun SignedInApp(
                 val name = destination.arguments?.getString("platform")
                 val platform = LearningPlatform.entries.firstOrNull { it.name == name }
                     ?: return@composable
+                val attendance = remember(destination) {
+                    LearningPage.forName(nav.previousBackStackEntry?.arguments?.getString("page"))?.attendance == true
+                }
                 val session = latestState.session
                 val login = latestState.learning.loginFor(platform)
                 BackHandler(onBack = closePlatformLogin)
@@ -488,8 +495,8 @@ internal fun SignedInApp(
                 PlatformLoginScreen(
                     platform = platform,
                     state = login,
-                    signIn = { username, password -> model.signInPlatform(platform, username, password) },
-                    startQrLogin = { model.startQrLogin(platform) },
+                    signIn = { username, password -> model.signInPlatform(platform, username, password, attendance) },
+                    startQrLogin = { model.startQrLogin(platform, attendance) },
                     resetLogin = model::resetPlatformLogin,
                     loadVault = { model.vaultItems(session) },
                     onSessionExpired = { model.expireSession(session) },
@@ -518,6 +525,7 @@ internal fun SignedInApp(
                             CourseTaskControls(
                                 platform = page.platform,
                                 courseId = key,
+                                lessons = (content as? LoadState.Ready)?.value as? CourseContent.Lessons,
                                 enabled = !courseId.isNullOrBlank() && content is LoadState.Ready &&
                                     learning.cachedCatalogs[page.platform] == null,
                                 receipt = latestState.courseTaskReceipts[taskKey] ?: LoadState.Idle,

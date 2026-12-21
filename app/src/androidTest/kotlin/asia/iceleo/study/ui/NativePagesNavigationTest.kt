@@ -1,6 +1,8 @@
 package asia.iceleo.study.ui
 
+import android.content.Context
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.test.assertIsDisplayed
@@ -14,6 +16,9 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToNode
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
+import asia.iceleo.study.BuildConfig
+import asia.iceleo.study.R
 import asia.iceleo.study.data.Announcement
 import asia.iceleo.study.data.DashboardTask
 import asia.iceleo.study.data.DashboardTaskLog
@@ -24,6 +29,8 @@ import asia.iceleo.study.data.LearningPage
 import asia.iceleo.study.data.StudyApi
 import asia.iceleo.study.data.StudyPage
 import asia.iceleo.study.data.StudySession
+import asia.iceleo.study.ui.update.InstalledUpdateAnnouncement
+import org.junit.Assume.assumeTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -31,6 +38,54 @@ import org.junit.runner.RunWith
 @RunWith(AndroidJUnit4::class)
 class NativePagesNavigationTest {
     @get:Rule val compose = createComposeRule()
+
+    @Test
+    fun updateAnnouncementWaitsForTheDashboardAndStaysDismissedOnReturn() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val version = context.resources.getInteger(R.integer.update_announcement_version)
+        assumeTrue(version == BuildConfig.VERSION_CODE)
+        val prefs = context.getSharedPreferences("update_announcements", Context.MODE_PRIVATE)
+        val readKey = "read_$version"
+        val wasRead = prefs.getBoolean(readKey, false).takeIf { prefs.contains(readKey) }
+        prefs.edit().remove(readKey).commit()
+        val canShow = mutableStateOf(false)
+        val title = context.getString(R.string.update_announcement_title)
+        try {
+            compose.setContent {
+                ZhixueTheme {
+                    val model = remember {
+                        StudyViewModel(
+                            EncryptedStudySessionStore(context, "fixture-dashboard-announcement"), StudyApi(loopbackApi),
+                        )
+                    }
+                    SignedInApp(
+                        state = SessionState.SignedIn("fixture@example.com", StudySession("fixture-token", null)),
+                        model = model,
+                        snackbar = remember { SnackbarHostState() },
+                        appearance = StudyAppearance.SYSTEM,
+                        changeAppearance = {},
+                        dashboardOverlay = { if (canShow.value) InstalledUpdateAnnouncement() },
+                    )
+                }
+            }
+            compose.onNodeWithText("学习服务").performClick()
+            compose.runOnIdle { canShow.value = true }
+            compose.onNodeWithText(title).assertDoesNotExist()
+
+            compose.onNodeWithText("工作台").performClick()
+            compose.onNodeWithText(title).assertIsDisplayed()
+            compose.onNodeWithText("知学 ${BuildConfig.VERSION_NAME}").assertIsDisplayed()
+            compose.onNodeWithText(context.getString(R.string.update_announcement_confirm)).performClick()
+            compose.onNodeWithText(title).assertDoesNotExist()
+            compose.onNodeWithText("学习服务").performClick()
+            compose.onNodeWithText("工作台").performClick()
+            compose.onNodeWithText(title).assertDoesNotExist()
+        } finally {
+            val edit = prefs.edit()
+            if (wasRead == null) edit.remove(readKey) else edit.putBoolean(readKey, wasRead)
+            edit.commit()
+        }
+    }
 
     @Test
     fun registrationAndPasswordRecoveryOpenNativeFormsFromSignIn() {

@@ -36,7 +36,9 @@ internal data class UpdateUiState(
     val visible: Boolean = false,
     val percent: Int? = null,
     val message: String? = null,
-)
+) {
+    val hasDialog: Boolean get() = (visible && offer != null) || message != null
+}
 
 internal fun shouldShowRestoredDownload(
     manual: Boolean,

@@ -80,7 +80,7 @@ class TaskReceiptPersistenceTest {
                 private val response by lazy {
                     when (url.path.removePrefix("/api/v1")) {
                         "/points/balance" -> 200 to """{"balance":"70"}"""
-                        "/chaoxing/courses" -> 200 to """{"courses":[{"id":"81_104_207","name":"课程"}]}"""
+                        "/course/courses" -> 200 to """{"courses":[{"id":"81_104_207","name":"课程"}]}"""
                         "/course/chapters/81_104_207" -> 200 to """{"chapters":[]}"""
                         "/course/start" -> {
                             val number = starts.incrementAndGet()

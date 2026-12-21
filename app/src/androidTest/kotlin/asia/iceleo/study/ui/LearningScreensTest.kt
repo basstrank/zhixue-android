@@ -26,6 +26,7 @@ import asia.iceleo.study.data.AttendanceTarget
 import asia.iceleo.study.data.CourseContent
 import asia.iceleo.study.data.CourseEntry
 import asia.iceleo.study.data.CourseTaskOptions
+import asia.iceleo.study.data.CourseTaskRange
 import asia.iceleo.study.data.EncryptedStudySessionStore
 import asia.iceleo.study.data.LearningPage
 import asia.iceleo.study.data.LearningPlatform
@@ -263,6 +264,54 @@ class LearningScreensTest {
         compose.onNodeWithText("已扫码，请在 智慧树 App 确认。").assertIsDisplayed()
         compose.onNodeWithText("账号密码").performClick()
         compose.onNodeWithText("智慧树账号").assertIsDisplayed()
+    }
+
+    @Test
+    fun courseRangeSearchUsesOriginalIdsAndAnExpiredSelectionBlocksStarting() {
+        val entries = (1..8).map { LessonEntry("课件$it", taskChapterId = "id-$it") }
+        val lessons = mutableStateOf(CourseContent.Lessons(entries))
+        var submitted: CourseTaskRange? = null
+        compose.setContent {
+            ZhixueTheme {
+                CourseDetailScreen(
+                    course = CourseEntry("实验课", "key"),
+                    content = LoadState.Ready(lessons.value),
+                    attendance = false,
+                    refresh = {},
+                    taskControls = {
+                        CourseTaskControls(
+                            platform = LearningPlatform.ICVE,
+                            courseId = "key",
+                            lessons = lessons.value,
+                            enabled = true,
+                            receipt = LoadState.Idle,
+                            start = { submitted = it.range },
+                            openTask = {}, openTasks = {}, openWallet = {},
+                        )
+                    },
+                )
+            }
+        }
+
+        fun choose(label: String, number: Int) {
+            compose.onNodeWithText(label).performScrollTo().performClick()
+            compose.onNodeWithText("搜索名称或序号").performTextInput(number.toString())
+            compose.onNodeWithText("$number · 课件$number").performClick()
+        }
+        choose("从哪里开始", 7)
+        choose("到哪里结束", 3)
+        val start = compose.onNodeWithText("开始学习任务")
+        start.assertIsNotEnabled()
+        choose("到哪里结束", 8)
+        start.performScrollTo().performClick()
+        compose.runOnIdle {
+            assertEquals(CourseTaskRange("id-7", "id-8"), submitted)
+            lessons.value = CourseContent.Lessons(entries.dropLast(1))
+        }
+        start.assertIsNotEnabled()
+        compose.onNodeWithText("重置").performScrollTo().performClick()
+        start.performScrollTo().performClick()
+        compose.runOnIdle { assertEquals(CourseTaskRange(), submitted) }
     }
 
     @Test

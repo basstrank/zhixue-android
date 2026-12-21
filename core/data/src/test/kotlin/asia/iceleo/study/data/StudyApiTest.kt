@@ -9,6 +9,7 @@ import okhttp3.mockwebserver.SocketPolicy
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Before
@@ -284,9 +285,90 @@ class StudyApiTest {
         assertEquals("POST", request.method)
         assertEquals("Bearer test-session", request.getHeader("Authorization"))
         assertEquals("12_34_56", body.getJSONArray("course_ids").getString(0))
+        assertEquals(0, body.getJSONObject("chapter_limits").length())
         assertEquals(1.5, body.getDouble("speed"), 0.0)
         assertEquals(true, body.getBoolean("email_notify"))
         assertEquals("", body.getString("password"))
+    }
+
+    @Test
+    fun selectedRangeUsesStableIdsAndNeverDowngradesToTheFullCourse() = runBlocking {
+        val options = CourseTaskOptions(1.5, false, CourseTaskRange("first", "last"))
+        respond(200, """{"task_id":"cx"}""")
+        respond(200, """{"task_id":"zhs"}""")
+        respond(200, """{"task_id":"icve"}""")
+        api.startChaoxingTask("session", "12_34_56", options)
+        api.startZhihuishuTask("session", "tree", options)
+        api.startIcveTask("session", "icve", options.emailNotify, options.range)
+        for (path in listOf("/course/range/start", "/course/zhihuishu/range/start", "/icve/range/start")) {
+            val request = recordedRequest()
+            assertEquals("/api/v1$path", request.path)
+            val body = JSONObject(request.body.readUtf8())
+            assertEquals("first", body.getString("start_chapter_id"))
+            assertEquals("last", body.getString("end_chapter_id"))
+            assertEquals(false, body.getBoolean("email_notify"))
+        }
+        respond(404, "{}")
+        assertProblem(ApiProblem.COURSE_TASK_INVALID) {
+            api.startZhihuishuTask("session", "tree", options.copy(range = CourseTaskRange("first")))
+        }
+        assertEquals(4, server.requestCount)
+        assertEquals(false, JSONObject(recordedRequest().body.readUtf8()).has("end_chapter_id"))
+    }
+
+    @Test
+    fun unsupportedRangeOnOlderNodesNeverRetriesAsAnEntireCourse() = runBlocking {
+        val options = CourseTaskOptions(range = CourseTaskRange("p2", "p3"))
+        val attempts = listOf<Pair<String, suspend () -> String>>(
+            "/course/range/start" to suspend { api.startChaoxingTask("session", "100_200_300", options) },
+            "/course/zhihuishu/range/start" to suspend { api.startZhihuishuTask("session", "tree", options) },
+            "/icve/range/start" to suspend { api.startIcveTask("session", "cells", false, options.range) },
+        )
+        for (status in listOf(404, 405)) {
+            for ((path, start) in attempts) {
+                respond(status, """{"detail":"Not Found"}""")
+                val error = runCatching { start() }.exceptionOrNull() as StudyApiException
+                assertEquals(ApiProblem.COURSE_TASK_INVALID, error.problem)
+                assertEquals("当前服务暂不支持此学习范围，任务未创建。", error.message)
+                assertEquals("/api/v1$path", recordedRequest().path)
+            }
+        }
+        assertEquals(6, server.requestCount)
+    }
+
+    @Test
+    fun endOnlyUsesExistingLimitsOnBothZhihuishuRoutesAndChaoxing() = runBlocking {
+        val options = CourseTaskOptions(range = CourseTaskRange(endChapterId = "42"))
+        respond(200, """{"task_id":"cx"}""")
+        api.startChaoxingTask("session", "12_34_56", options)
+        val request = recordedRequest()
+        assertEquals("/api/v1/course/start", request.path)
+        assertEquals("42", JSONObject(request.body.readUtf8()).getJSONObject("chapter_limits").getString("12_34_56"))
+        respond(405, "{}")
+        respond(200, """{"task_id":"zhs"}""")
+        api.startZhihuishuTask("session", "tree", options)
+        repeat(2) {
+            assertEquals("42", JSONObject(recordedRequest().body.readUtf8()).getString("end_chapter_id"))
+        }
+    }
+
+    @Test
+    fun zhihuishuGroupsVideosByChapterIdAndRejectsMissingOrReversedBounds() = runBlocking {
+        respond(200, """{"data":{"courseId":"x"}}""")
+        respond(200, """{"videos":[
+            {"chapter_id":10,"chapter_title":"导论","title":"甲"},
+            {"chapter_id":10,"chapter_title":"导论","title":"乙"},
+            {"chapter_id":2,"chapter_title":"导论","title":"丙"}
+        ]}""")
+        val lessons = CourseContent.Lessons(api.lessons("test-session", LearningPlatform.ZHIHUISHU, CourseEntry("课", "x")))
+        assertLearningGet("/api/v1/course/zhihuishu/courses/x")
+        assertLearningGet("/api/v1/course/zhihuishu/videos/x")
+        assertEquals(listOf("10", "2"), lessons.taskChapters.map { it.id })
+        assertEquals(true, lessons.allowsRange(CourseTaskRange("10", "2")))
+        assertEquals(true, lessons.allowsRange(CourseTaskRange("2", "2")))
+        assertEquals(false, lessons.allowsRange(CourseTaskRange("2", "10")))
+        assertEquals(false, lessons.allowsRange(CourseTaskRange("gone", "2")))
+        assertEquals(false, lessons.allowsRange(CourseTaskRange(endChapterId = "gone")))
     }
 
     @Test
@@ -392,18 +474,41 @@ class StudyApiTest {
     }
 
     @Test
-    fun signsIntoChaoxingThroughTheExistingStudySession() = runBlocking {
-        respond(200, """{"success":true,"logged_in":true}""")
+    fun signsIntoChaoxingCoursesThroughTheCourseNode() = runBlocking {
+        respond(200, """{"status":"success","courses":[]}""")
 
         api.signInPlatform("test-session", LearningPlatform.CHAOXING, "13800000000", "fixture-password")
 
         val request = recordedRequest()
         val body = JSONObject(request.body.readUtf8())
-        assertEquals("/api/v1/chaoxing/login", request.path)
+        assertEquals("/api/v1/course/login", request.path)
+        assertEquals("chaoxing", body.getString("platform"))
         assertEquals("POST", request.method)
         assertEquals("Bearer test-session", request.getHeader("Authorization"))
         assertEquals("13800000000", body.getString("username"))
         assertEquals("fixture-password", body.getString("password"))
+    }
+
+    @Test
+    fun chaoxingAttendanceKeepsItsOwnLoginEndpoint() = runBlocking {
+        respond(200, """{"status":true}""")
+        api.signInPlatform("test-session", LearningPlatform.CHAOXING, "user", "pass", attendance = true)
+        val request = recordedRequest()
+        assertEquals("/api/v1/chaoxing/login", request.path)
+        assertFalse(JSONObject(request.body.readUtf8()).has("platform"))
+    }
+
+    @Test
+    fun chaoxingQrLoginAndPollStayInTheirOriginalService() = runBlocking {
+        for ((attendance, prefix) in listOf(false to "course", true to "chaoxing")) {
+            respond(200, """{"session_id":"qr 1","qr_code":"$fixturePng"}""")
+            respond(200, """{"status":"success"}""")
+            val qr = api.startQrLogin("test-session", LearningPlatform.CHAOXING, attendance)
+            assertEquals("/api/v1/$prefix/qr-login", recordedRequest().path)
+            val status = api.qrLoginStatus("test-session", LearningPlatform.CHAOXING, qr.id, attendance)
+            assertEquals(LearningQrStage.APPROVED, status.stage)
+            assertLearningGet("/api/v1/$prefix/login-status/qr%201")
+        }
     }
 
     @Test
@@ -759,7 +864,7 @@ class StudyApiTest {
         assertEquals(listOf("第一章", "第二章"), lessons.map(LessonEntry::title))
         assertEquals(true, lessons.first().finished)
         assertNull(lessons.last().finished)
-        assertLearningGet("/api/v1/chaoxing/courses")
+        assertLearningGet("/api/v1/course/courses")
         assertLearningGet("/api/v1/course/chapters/81_104_207")
     }
 

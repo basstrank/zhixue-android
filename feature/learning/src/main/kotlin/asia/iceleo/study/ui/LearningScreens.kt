@@ -56,7 +56,7 @@ import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 
-private const val SEARCH_THRESHOLD = 6
+internal const val SEARCH_THRESHOLD = 6
 
 @Composable
 fun CoursesScreen(
@@ -130,7 +130,7 @@ fun CoursesScreen(
 private val CourseCacheTimeFormat = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm")
 
 @Composable
-private fun LearningSearch(label: String, query: String, change: (String) -> Unit) {
+internal fun LearningSearch(label: String, query: String, change: (String) -> Unit) {
     val focus = LocalFocusManager.current
     OutlinedTextField(
         value = query,

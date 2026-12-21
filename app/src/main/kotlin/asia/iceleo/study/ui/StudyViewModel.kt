@@ -6,6 +6,7 @@ import asia.iceleo.study.data.AccountSettingsApi
 import asia.iceleo.study.data.ApiProblem
 import asia.iceleo.study.data.AttendanceProof
 import asia.iceleo.study.data.AttendanceTarget
+import asia.iceleo.study.data.CourseContent
 import asia.iceleo.study.data.CourseTaskOptions
 import asia.iceleo.study.data.CourseTaskRepository
 import asia.iceleo.study.data.DashboardTaskSource
@@ -224,9 +225,11 @@ internal class StudyViewModel @Inject constructor(
     fun loadChaoxingPendingAttendance(force: Boolean = false) { learning?.loadChaoxingPendingAttendance(force) }
     fun loadChaoxingChatAttendance() { learning?.loadChaoxingChatAttendance() }
     fun resetPlatformLogin() { learning?.resetPlatformLogin() }
-    fun startQrLogin(platform: LearningPlatform) { learning?.startQrLogin(platform) }
-    fun signInPlatform(platform: LearningPlatform, username: String, password: String) {
-        learning?.signInPlatform(platform, username, password)
+    fun startQrLogin(platform: LearningPlatform, attendance: Boolean = false) {
+        learning?.startQrLogin(platform, attendance)
+    }
+    fun signInPlatform(platform: LearningPlatform, username: String, password: String, attendance: Boolean = false) {
+        learning?.signInPlatform(platform, username, password, attendance)
     }
 
     fun submitAttendance(
@@ -290,7 +293,9 @@ internal class StudyViewModel @Inject constructor(
         val courseId = if (key.page.platform == LearningPlatform.ICVE) course.icveCourse?.courseId else key.courseKey
         if (courseId.isNullOrBlank()) return
         val detail = current.learning.detail
-        if (detail?.page != key.page || detail.courseKey != key.courseKey || detail.content !is LoadState.Ready) return
+        if (detail?.page != key.page || detail.courseKey != key.courseKey) return
+        val lessons = (detail.content as? LoadState.Ready)?.value as? CourseContent.Lessons ?: return
+        if (!lessons.allowsRange(options.range)) return
         val previous = current.courseTaskReceipts[key] as? LoadState.Failed
         if (previous?.problem == ApiProblem.COURSE_TASK_UNCONFIRMED) return
 

@@ -98,9 +98,9 @@ class StudyViewModelRegressionTest {
     private fun openChaoxingCourse(createTask: () -> Pair<Int, String>) {
         start { path ->
             when (path) {
-                "/chaoxing/courses" -> 200 to """{"courses":[{"id":"81_104_207","name":"测试课程"}]}"""
+                "/course/courses" -> 200 to """{"courses":[{"id":"81_104_207","name":"测试课程"}]}"""
                 "/course/chapters/81_104_207" -> 200 to """{"chapters":[]}"""
-                "/chaoxing/login" -> 200 to """{"logged_in":true}"""
+                "/course/login" -> 200 to """{"logged_in":true}"""
                 "/course/start" -> createTask()
                 "/points/ledger", "/points/orders" -> 200 to """{"items":[]}"""
                 "/course/tasks", "/chaoxing/task-list", "/course/zhihuishu/tasks", "/icve/tasks" -> 200 to "[]"
@@ -216,7 +216,7 @@ class StudyViewModelRegressionTest {
         val key = CourseTaskKey(page, "81_104_207")
         start { path ->
             when (path) {
-                "/chaoxing/courses" -> 200 to """{"courses":[{"id":"81_104_207","name":"课程一"},{"id":"84_105_222","name":"课程二"}]}"""
+                "/course/courses" -> 200 to """{"courses":[{"id":"81_104_207","name":"课程一"},{"id":"84_105_222","name":"课程二"}]}"""
                 "/course/chapters/81_104_207", "/course/chapters/84_105_222" -> 200 to """{"chapters":[]}"""
                 "/course/start" -> {
                     writes.incrementAndGet()
@@ -279,7 +279,7 @@ class StudyViewModelRegressionTest {
     @Test fun detailDenialInvalidatesTheOfflineCatalog() = runBlocking {
         start { path ->
             when (path) {
-                "/chaoxing/courses" -> throw IOException("offline")
+                "/course/courses" -> throw IOException("offline")
                 "/course/chapters/81_104_207" -> 401 to """{"detail":"请先登录学习通"}"""
                 else -> error(path)
             }
@@ -299,8 +299,8 @@ class StudyViewModelRegressionTest {
         cache.allowClear = allowClear
         start { path ->
             when (path) {
-                "/chaoxing/courses" -> throw IOException("offline")
-                "/chaoxing/login" -> 200 to """{"success":true,"logged_in":true}"""
+                "/course/courses" -> throw IOException("offline")
+                "/course/login" -> 200 to """{"success":true,"logged_in":true}"""
                 else -> error(path)
             }
         }

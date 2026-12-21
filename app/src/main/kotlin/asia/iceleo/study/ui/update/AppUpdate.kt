@@ -23,12 +23,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import java.util.Locale
 
 @Composable
-internal fun AppUpdate(model: UpdateViewModel, activity: ComponentActivity) {
-    val state by model.state.collectAsStateWithLifecycle()
+internal fun AppUpdate(state: UpdateUiState, model: UpdateViewModel, activity: ComponentActivity) {
     LaunchedEffect(model) { model.check() }
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { model.check() }
     val offer = state.offer

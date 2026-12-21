@@ -73,7 +73,7 @@ class CourseTaskRepository(private val api: StudyApi, private val receipts: Rece
             when (page.platform) {
                 LearningPlatform.CHAOXING -> api.startChaoxingTask(token, courseId, options)
                 LearningPlatform.ZHIHUISHU -> api.startZhihuishuTask(token, courseId, options)
-                LearningPlatform.ICVE -> api.startIcveTask(token, courseId, options.emailNotify)
+                LearningPlatform.ICVE -> api.startIcveTask(token, courseId, options.emailNotify, options.range)
             }
         } catch (error: StudyApiException) {
             // Keep the pending marker only when the request may still have created a task. A clear

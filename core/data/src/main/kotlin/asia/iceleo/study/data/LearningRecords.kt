@@ -6,7 +6,7 @@ import org.json.JSONObject
 import kotlin.math.roundToInt
 
 enum class LearningPlatform(val label: String, val catalogPath: String) {
-    CHAOXING("学习通", "/chaoxing/courses"),
+    CHAOXING("学习通", "/course/courses"),
     ZHIHUISHU("智慧树", "/course/zhihuishu/courses"),
     ICVE("智慧职教", "/icve/courses"),
 }
@@ -55,7 +55,10 @@ data class LessonEntry(
     val progress: Int? = null,
     val finished: Boolean? = null,
     val format: String? = null,
+    val taskChapterId: String? = null,
 )
+
+data class CourseTaskChapter(val id: String, val title: String)
 
 enum class AttendanceStatus(val label: String) {
     SIGNED("已签到"),
@@ -118,7 +121,18 @@ fun AttendanceProof.isValidFor(type: ChaoxingSignType): Boolean = when (type) {
 data class AttendanceResult(val signed: Boolean, val message: String)
 
 sealed interface CourseContent {
-    data class Lessons(val entries: List<LessonEntry>) : CourseContent
+    data class Lessons(val entries: List<LessonEntry>) : CourseContent {
+        val taskChapters: List<CourseTaskChapter> = entries.mapNotNull { entry ->
+            entry.taskChapterId?.let { CourseTaskChapter(it, entry.section ?: entry.title) }
+        }.distinctBy(CourseTaskChapter::id)
+
+        fun allowsRange(range: CourseTaskRange): Boolean {
+            if (range.isFullCourse) return true
+            val start = range.startChapterId?.let { id -> taskChapters.indexOfFirst { it.id == id } } ?: 0
+            val end = range.endChapterId?.let { id -> taskChapters.indexOfFirst { it.id == id } } ?: taskChapters.lastIndex
+            return start >= 0 && start <= end
+        }
+    }
     data class Attendance(val entries: List<AttendanceEntry>) : CourseContent
 }
 
@@ -151,6 +165,7 @@ internal fun readLessons(payload: Any, platform: LearningPlatform): List<LessonE
                     "false", "0" -> false
                     else -> null
                 },
+                taskChapterId = chapter.chapterId(platform, "id"),
             )
         }
         LearningPlatform.ZHIHUISHU -> {
@@ -161,12 +176,17 @@ internal fun readLessons(payload: Any, platform: LearningPlatform): List<LessonE
             (chapters?.takeIf { it.length() > 0 } ?: sections ?: chapters)
                 ?.objects().orEmpty().flatMap { chapter ->
                     val title = chapter.text("chapterName", "name", "title") ?: "未命名章节"
+                    val chapterId = chapter.chapterId(platform, "id", "chapterId")
                     val videos = chapter.firstArray("videoLearningDtos", "videoDtos", "videos")
                     if (videos == null || videos.length() == 0) {
                         listOf(LessonEntry(title))
                     } else {
                         videos.objects().map { video ->
-                            LessonEntry(video.text("videoName", "name", "title") ?: "未命名视频", title)
+                            LessonEntry(
+                                video.text("videoName", "name", "title") ?: "未命名视频",
+                                section = title,
+                                taskChapterId = chapterId,
+                            )
                         }
                     }
                 }
@@ -181,9 +201,28 @@ internal fun readLessons(payload: Any, platform: LearningPlatform): List<LessonE
                     progress = leaf.text("_speed")?.toDoubleOrNull()
                         ?.takeIf { it in 0.0..100.0 }?.roundToInt(),
                     format = leaf.text("fileType"),
+                    taskChapterId = leaf.chapterId(platform, "id"),
                 )
             }
         }
+    }
+
+private fun JSONObject.chapterId(platform: LearningPlatform, vararg fields: String): String? =
+    fields.firstNotNullOfOrNull { field ->
+        val raw = opt(field)
+        if (raw is Number || raw is String) {
+            raw.toString().trim().takeIf { it.length in 1..platform.maxTaskChapterIdLength }
+        } else null
+    }
+
+internal fun readZhihuishuVideos(payload: Any): List<LessonEntry> =
+    payload.learningArray("videos").objects().map { video ->
+        LessonEntry(
+            title = video.text("title", "videoName", "name") ?: "未命名视频",
+            section = video.text("chapter_title", "chapterName") ?: "未命名章节",
+            finished = video.text("status")?.let { it == "completed" },
+            taskChapterId = video.chapterId(LearningPlatform.ZHIHUISHU, "chapter_id", "chapterId"),
+        )
     }
 
 internal fun readChaoxingAttendance(payload: Any): List<AttendanceEntry> =
