@@ -27,8 +27,28 @@ import asia.iceleo.study.data.LearningPage
 import kotlinx.coroutines.delay
 
 private enum class AttendanceTab(val label: String) {
-    MANUAL("手动签到"), PENDING("待处理"), CHAT("群聊签到"), MONITOR("活动监控"), HISTORY("签到记录"), ACCOUNT("账号"),
+    MANUAL("手动签到"), SIGN_SHARE("单账户代签"), PENDING("待处理"), CHAT("群聊签到"), MONITOR("活动监控"),
+    HISTORY("签到记录"), ACCOUNT("账号"),
 }
+
+/** Callbacks the app wires to the single-account sign share panel. */
+data class SignShareActions(
+    val loadAccounts: () -> Unit = {},
+    val loadPhotoInfo: () -> Unit = {},
+    val selectAccount: (String) -> Unit = {},
+    val changeTtl: (String) -> Unit = {},
+    val changeDynamicQr: (Boolean) -> Unit = {},
+    val readPhoto: (suspend () -> asia.iceleo.study.data.SignSharePhoto) -> Unit = {},
+    val changePhoto: (asia.iceleo.study.data.SignSharePhoto?) -> Unit = {},
+    val create: () -> Boolean = { false },
+    val revoke: () -> Boolean = { false },
+    val refreshHistory: () -> Unit = {},
+    val reset: () -> Unit = {},
+    val foreground: (Boolean) -> Unit = {},
+    val copy: (String) -> Unit = {},
+    val share: (String) -> Unit = {},
+    val open: (String) -> Unit = {},
+)
 
 @Composable
 fun ChaoxingAttendanceWorkspace(
@@ -40,7 +60,31 @@ fun ChaoxingAttendanceWorkspace(
     openTasks: () -> Unit,
     openAccount: () -> Unit,
     reconcileSubmission: (AttendanceTarget) -> Unit = {},
+    signShare: SignShareActions = SignShareActions(),
+    signShareOnly: Boolean = false,
 ) {
+    if (signShareOnly) {
+        SignSharePanel(
+            state = state.signShare,
+            loadAccounts = signShare.loadAccounts,
+            loadPhotoInfo = signShare.loadPhotoInfo,
+            selectAccount = signShare.selectAccount,
+            changeTtl = signShare.changeTtl,
+            changeDynamicQr = signShare.changeDynamicQr,
+            readPhoto = signShare.readPhoto,
+            changePhoto = signShare.changePhoto,
+            create = signShare.create,
+            revoke = signShare.revoke,
+            refreshHistory = signShare.refreshHistory,
+            reset = signShare.reset,
+            foreground = signShare.foreground,
+            copy = signShare.copy,
+            share = signShare.share,
+            open = signShare.open,
+            openAccount = openAccount,
+        )
+        return
+    }
     val page = LearningPage.CHAOXING_ATTENDANCE
     val submission = state.attendanceSubmission?.takeIf { it.page == page }
     val blocked: (AttendanceTarget) -> Boolean = { target -> state.blocksAttendance(target) }
@@ -59,6 +103,25 @@ fun ChaoxingAttendanceWorkspace(
                 AttendanceTab.MANUAL -> ChaoxingAttendanceScreen(
                     state.chaoxingAttendance, refresh, state.chaoxingPendingAttendance, submission, openAttendance,
                     blocked, reconcile, pendingTargets,
+                )
+                AttendanceTab.SIGN_SHARE -> SignSharePanel(
+                    state = state.signShare,
+                    loadAccounts = signShare.loadAccounts,
+                    loadPhotoInfo = signShare.loadPhotoInfo,
+                    selectAccount = signShare.selectAccount,
+                    changeTtl = signShare.changeTtl,
+                    changeDynamicQr = signShare.changeDynamicQr,
+                    readPhoto = signShare.readPhoto,
+                    changePhoto = signShare.changePhoto,
+                    create = signShare.create,
+                    revoke = signShare.revoke,
+                    refreshHistory = signShare.refreshHistory,
+                    reset = signShare.reset,
+                    foreground = signShare.foreground,
+                    copy = signShare.copy,
+                    share = signShare.share,
+                    open = signShare.open,
+                    openAccount = openAccount,
                 )
                 AttendanceTab.PENDING -> AttendanceActivityScreen(
                     "课程与班级待签到", state.chaoxingPendingAttendance, pendingRefresh, submission, openAttendance,

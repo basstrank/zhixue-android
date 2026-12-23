@@ -58,6 +58,10 @@ fun ServicesScreen(openPage: (StudyPage) -> Unit) {
                         if (index > 0) EntryDivider()
                         val title = if (link.attendance) "签到记录" else "课程与章节"
                         EntryRow(title, link.page.icon) { openPage(link.page) }
+                        if (link.page == StudyPage.CHAOXING_ATTENDANCE) {
+                            EntryDivider()
+                            EntryRow("代签", link.page.icon) { openPage(StudyPage.CHAOXING_SIGN_SHARE) }
+                        }
                     }
                 }
             }

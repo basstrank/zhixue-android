@@ -11,7 +11,7 @@ const val FEEDBACK_MAX_IMAGES = 3
 const val FEEDBACK_MAX_IMAGE_BYTES = 2 * 1024 * 1024
 const val FEEDBACK_MAX_TEXT = 2_000
 val feedbackImageTypes = setOf("image/jpeg", "image/png", "image/webp")
-private const val FEEDBACK_HISTORY_CHAR_LIMIT = 9 * 1024 * 1024
+private const val FEEDBACK_RESPONSE_CHAR_LIMIT = 9 * 1024 * 1024
 
 data class StudyUpload(val name: String, val mimeType: String, val bytes: ByteArray) {
     fun base64(): String = Base64.getEncoder().encodeToString(bytes)
@@ -70,10 +70,12 @@ class AccountServicesApi(private val api: StudyApi, private val token: String) {
     suspend fun feedbackRecords(): FeedbackRecords {
         val payload = readFeedbackHistory()
         val records = payload.items("items").map { item ->
-            val images = item.optJSONArray("images")?.textItems().orEmpty()
-            val replies = item.items("replies", required = false).map {
-                FeedbackReply(it.text("admin"), it.text("content"), it.text("created_at"))
-            }
+            val images = item.optJSONArray("images")?.feedbackImages().orEmpty()
+            // A missing or mistyped `replies` field must stay distinguishable from an empty reply
+            // list, otherwise the screen cannot tell "the server sent no reply body" apart from
+            // "this feedback has no reply yet".
+            val replyArray = item.optJSONArray("replies")
+            val replies = replyArray?.feedbackReplies().orEmpty()
             FeedbackRecord(
                 id = item.text("id"),
                 content = item.text("content"),
@@ -82,12 +84,25 @@ class AccountServicesApi(private val api: StudyApi, private val token: String) {
                 createdAt = item.text("created_at"),
                 rewardPoints = item.decimal("reward_points")?.takeIf { it.signum() > 0 },
                 images = images,
-                imageCount = item.optInt("image_count", images.size),
+                imageCount = item.optInt("image_count", images.size).coerceAtLeast(0),
                 replies = replies,
-                replyCount = item.optInt("reply_count", replies.size),
+                replyCount = item.optInt("reply_count", replies.size).coerceAtLeast(0),
+                repliesReturned = replyArray != null,
             )
         }
         return FeedbackRecords(payload.optInt("total", records.size), records)
+    }
+
+    suspend fun feedbackDetails(feedbackId: Long): FeedbackDetails {
+        if (feedbackId <= 0) throw StudyApiException(ApiProblem.REJECTED)
+        val detail = api.nativeRequest(
+            "/feedback/$feedbackId", token = token, responseCharLimit = FEEDBACK_RESPONSE_CHAR_LIMIT,
+        ) as? JSONObject ?: invalidServiceResponse()
+        if (detail.text("id").toLongOrNull() != feedbackId) invalidServiceResponse()
+        val replies = detail.optJSONArray("replies")
+        val images = detail.optJSONArray("images")
+        if (replies == null && images == null) invalidServiceResponse()
+        return FeedbackDetails(replies?.feedbackReplies().orEmpty(), images?.feedbackImages().orEmpty())
     }
 
     private suspend fun readFeedbackHistory(): JSONObject {
@@ -95,7 +110,7 @@ class AccountServicesApi(private val api: StudyApi, private val token: String) {
         while (true) {
             try {
                 return api.nativeRequest(
-                    "/feedback?limit=$recordLimit", token = token, responseCharLimit = FEEDBACK_HISTORY_CHAR_LIMIT,
+                    "/feedback?limit=$recordLimit", token = token, responseCharLimit = FEEDBACK_RESPONSE_CHAR_LIMIT,
                 ) as? JSONObject ?: invalidServiceResponse()
             } catch (error: StudyApiException) {
                 if (error.problem != ApiProblem.RESPONSE_TOO_LARGE || recordLimit == 1) throw error
@@ -209,6 +224,8 @@ data class InvitePerson(
 
 data class FeedbackRecords(val total: Int, val items: List<FeedbackRecord>)
 
+data class FeedbackDetails(val replies: List<FeedbackReply>, val images: List<String>)
+
 data class FeedbackRecord(
     val id: String,
     val content: String,
@@ -220,6 +237,8 @@ data class FeedbackRecord(
     val imageCount: Int,
     val replies: List<FeedbackReply>,
     val replyCount: Int,
+    /** False when the list response carried no `replies` array for this record at all. */
+    val repliesReturned: Boolean = true,
 )
 
 data class FeedbackReply(val author: String, val content: String, val createdAt: String)
@@ -229,8 +248,19 @@ data class ContactImage(val source: String, val caption: String)
 
 private fun JSONObject.items(key: String, required: Boolean = true): List<JSONObject> {
     val array = optJSONArray(key) ?: if (required) invalidServiceResponse() else return emptyList()
-    return List(array.length()) { index -> array.optJSONObject(index) ?: invalidServiceResponse() }
+    return array.objects()
 }
+
+private fun JSONArray.objects(): List<JSONObject> =
+    List(length()) { index -> optJSONObject(index) ?: invalidServiceResponse() }
+
+private fun JSONArray.feedbackReplies(): List<FeedbackReply> =
+    (0 until length()).mapNotNull { index ->
+        optJSONObject(index)?.let { FeedbackReply(it.text("admin"), it.text("content"), it.text("created_at")) }
+    }
+
+private fun JSONArray.feedbackImages(): List<String> =
+    (0 until length()).mapNotNull { (opt(it) as? String)?.takeIf(String::isNotBlank) }
 
 private fun JSONArray.textItems(): List<String> = List(length()) { index -> opt(index).asText() }
 private fun JSONObject.text(key: String): String = opt(key).asText()

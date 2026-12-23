@@ -1,5 +1,10 @@
 package asia.iceleo.study.ui
 
+import android.content.ActivityNotFoundException
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
 import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.tween
@@ -44,6 +49,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
@@ -561,10 +567,11 @@ internal fun SignedInApp(
             }
             composable(STUDY_PAGE_ROUTE) { destination ->
                 val pageName = destination.arguments?.getString("page")
-                val learning = LearningPage.forName(pageName)
+                val signShareOnly = pageName == StudyPage.CHAOXING_SIGN_SHARE.name
+                val learning = if (signShareOnly) LearningPage.CHAOXING_ATTENDANCE else LearningPage.forName(pageName)
                 if (learning != null) {
                     LearningDestination(
-                        learning, latestState.learning, model,
+                        learning, latestState.learning, model, snackbar,
                         openCourse = { key ->
                             nav.navigate("study-page/${learning.page.name}/course/${Uri.encode(key)}") {
                                 launchSingleTop = true
@@ -572,6 +579,7 @@ internal fun SignedInApp(
                         },
                         openTasks = learning.courseTaskSource()?.let { source -> { openTaskHistory(source) } },
                         openAccount = { openPlatformLogin(learning.platform) },
+                        signShareOnly = signShareOnly,
                     )
                     return@composable
                 }
@@ -620,17 +628,37 @@ private fun LearningDestination(
     page: LearningPage,
     state: LearningState,
     model: StudyViewModel,
+    snackbar: SnackbarHostState,
     openCourse: (String) -> Unit,
     openTasks: (() -> Unit)?,
     openAccount: () -> Unit,
+    signShareOnly: Boolean = false,
 ) {
-    if (state.service(page) == LoadState.Idle) {
+    val scope = rememberCoroutineScope()
+    if (!signShareOnly && state.service(page) == LoadState.Idle) {
         LaunchedEffect(page) { model.loadLearningPage(page) }
     }
     val refresh = { model.loadLearningPage(page, force = true) }
     if (page == LearningPage.CHAOXING_ATTENDANCE) {
+        val context = LocalContext.current
+        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        val shareLink: (String) -> Unit = { url ->
+            try {
+                context.startActivity(Intent.createChooser(SignShareIntents.share(url), "分享帮签链接"))
+            } catch (_: ActivityNotFoundException) {
+                scope.launch { snackbar.showSnackbar("此设备没有可用的分享应用。") }
+            }
+        }
+        val openLink: (String) -> Unit = { url ->
+            try {
+                context.startActivity(SignShareIntents.open(url))
+            } catch (_: ActivityNotFoundException) {
+                scope.launch { snackbar.showSnackbar("此设备没有可用的浏览器。") }
+            }
+        }
         ChaoxingAttendanceWorkspace(
             state = state,
+            signShareOnly = signShareOnly,
             refresh = refresh,
             pendingRefresh = { model.loadChaoxingPendingAttendance(force = true) },
             loadChat = model::loadChaoxingChatAttendance,
@@ -647,6 +675,28 @@ private fun LearningDestination(
             openTasks = openTasks ?: {},
             openAccount = openAccount,
             reconcileSubmission = { model.dismissAttendanceSubmission(it) },
+            signShare = SignShareActions(
+                // Opening the panel and its refresh button both re-read the server list, so an
+                // account added through the platform login page shows up without leaving the tab.
+                loadAccounts = { model.loadSignShareAccounts(force = true) },
+                loadPhotoInfo = { model.loadSignSharePhotoInfo(force = true) },
+                selectAccount = model::selectSignShareAccount,
+                changeTtl = model::setSignShareTtl,
+                changeDynamicQr = model::setSignShareDynamicQr,
+                readPhoto = model::readSignSharePhoto,
+                changePhoto = model::setSignSharePhoto,
+                create = model::createSignShareLink,
+                revoke = model::revokeSignShareLink,
+                refreshHistory = model::refreshSignShareHistory,
+                reset = model::resetSignShare,
+                foreground = model::setSignSharePolling,
+                copy = { url ->
+                    clipboard.setPrimaryClip(ClipData.newPlainText("帮签链接", url))
+                    scope.launch { snackbar.showSnackbar("帮签链接已复制。") }
+                },
+                share = shareLink,
+                open = openLink,
+            ),
         )
     } else {
         CoursesScreen(

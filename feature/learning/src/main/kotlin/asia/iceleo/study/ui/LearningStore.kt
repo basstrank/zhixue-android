@@ -10,14 +10,24 @@ import asia.iceleo.study.data.LearningPage
 import asia.iceleo.study.data.LearningPlatform
 import asia.iceleo.study.data.LearningQrStage
 import asia.iceleo.study.data.OfflineCourseCache
+import asia.iceleo.study.data.SignShareApi
+import asia.iceleo.study.data.SignShareLink
+import asia.iceleo.study.data.SignSharePhoto
+import asia.iceleo.study.data.SignShareProgress
 import asia.iceleo.study.data.StudyApi
 import asia.iceleo.study.data.StudyApiException
 import asia.iceleo.study.data.StudySession
 import asia.iceleo.study.data.awaitLearningQrApproval
+import java.time.Duration
+import java.time.Instant
+import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.TimeMark
+import kotlin.time.TimeSource
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -47,6 +57,18 @@ class LearningStore(
     private var courseRequest: Job? = null
     private val platformLoginLock = Mutex()
     private var platformLoginRequest: Job? = null
+    private var signShareApi: SignShareApi? = null
+    private var signShareAccountsRequest: Job? = null
+    private var signSharePhotoRequest: Job? = null
+    private var signSharePhotoRead: Job? = null
+    private var signShareCreateRequest: Job? = null
+    private var signShareRevokeRequest: Job? = null
+    private var signShareStatusRequest: Job? = null
+    private var signSharePollRequest: Job? = null
+    private var signShareExpiryRequest: Job? = null
+    private var signShareHistoryRequest: Job? = null
+    private var signShareRateLimitUntil: TimeMark? = null
+    private var signShareForegroundHolders = 0
 
     fun cancel() {
         cancelled = true
@@ -59,6 +81,16 @@ class LearningStore(
         attendanceSubmissionRequest?.cancel()
         courseRequest?.cancel()
         platformLoginRequest?.cancel()
+        signShareAccountsRequest?.cancel()
+        signSharePhotoRequest?.cancel()
+        signSharePhotoRead?.cancel()
+        signShareCreateRequest?.cancel()
+        signShareRevokeRequest?.cancel()
+        signShareStatusRequest?.cancel()
+        signSharePollRequest?.cancel()
+        signShareExpiryRequest?.cancel()
+        signShareHistoryRequest?.cancel()
+        signShareForegroundHolders = 0
     }
 
     private fun publish(next: LearningState) {
@@ -111,19 +143,36 @@ class LearningStore(
         }
     }
 
-    private fun loadChaoxingAttendance(force: Boolean) {
+    private fun loadChaoxingAttendance(force: Boolean, signShareToken: String? = null) {
         if (!active || chaoxingAttendanceRequest?.isActive == true ||
             (!force && state.chaoxingAttendance != LoadState.Idle)
         ) return
 
         publish(state.copy(chaoxingAttendance = LoadState.Loading))
         chaoxingAttendanceRequest = scope.launch {
-            loadAuthenticated({
-                val token = session.accessToken
-                api.verifyLearningSession(token, LearningPlatform.CHAOXING)
-                api.chaoxingAttendance(token)
-            }, LearningPlatform.CHAOXING, attendance = true) { result ->
-                state.copy(chaoxingAttendance = result)
+            try {
+                loadAuthenticated({
+                    val token = session.accessToken
+                    api.verifyLearningSession(token, LearningPlatform.CHAOXING)
+                    api.chaoxingAttendance(token)
+                }, LearningPlatform.CHAOXING, attendance = true) { result ->
+                    val signShare = state.signShare
+                    val history = if (signShareToken != null && signShare.link?.token == signShareToken) {
+                        when (result) {
+                            is LoadState.Ready -> signShare.copy(historyRefresh = LoadState.Ready(Unit))
+                            is LoadState.Failed -> signShare.copy(historyRefresh = result)
+                            else -> signShare
+                        }
+                    } else signShare
+                    state.copy(chaoxingAttendance = result, signShare = history)
+                }
+            } finally {
+                val signShare = state.signShare
+                if (signShareToken != null && signShare.link?.token == signShareToken &&
+                    signShare.historyRefresh == LoadState.Loading
+                ) {
+                    publishSignShare(signShare.copy(historyRefresh = LoadState.Failed("签到记录暂未刷新")))
+                }
             }
         }
     }
@@ -390,6 +439,430 @@ class LearningStore(
         withContext(NonCancellable) {
             sessionPersistenceLock.withLock { if (!cancelled) courseCache?.clear(platform) }
         }
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Single-account sign share. The server owns scanning, execution, billing and history; this
+    // store only creates, inspects and revokes its own round for the current study session.
+    // ---------------------------------------------------------------------------------------
+
+    private fun shareApi(): SignShareApi =
+        signShareApi ?: SignShareApi(api, session.accessToken).also { signShareApi = it }
+
+    private fun publishSignShare(next: SignShareState) {
+        if (!active) return
+        publish(state.copy(signShare = next))
+    }
+
+    fun loadSignShareAccounts(force: Boolean = false) {
+        if (!active || signShareAccountsRequest?.isActive == true) return
+        val current = state.signShare
+        if (!force && current.accounts != LoadState.Idle) return
+        if (current.accounts !is LoadState.Ready) publishSignShare(current.copy(accounts = LoadState.Loading))
+        signShareAccountsRequest = scope.launch {
+            val result = try {
+                LoadState.Ready(shareApi().accounts())
+            } catch (error: StudyApiException) {
+                currentCoroutineContext().ensureActive()
+                if (!active) return@launch
+                if (error.problem == ApiProblem.SESSION_EXPIRED) {
+                    onSessionExpired(session)
+                    return@launch
+                }
+                LoadState.Failed(error.message, error.problem)
+            }
+            currentCoroutineContext().ensureActive()
+            if (!active) return@launch
+            val accounts = (result as? LoadState.Ready)?.value.orEmpty()
+            val latest = state.signShare
+            publishSignShare(
+                latest.copy(
+                    accounts = result,
+                    selectedUsername = if (latest.formEditable) {
+                        latest.selectedUsername?.takeIf { name -> accounts.any { it.username == name && it.hasPassword } }
+                    } else latest.selectedUsername,
+                ),
+            )
+        }
+    }
+
+    fun loadSignSharePhotoInfo(force: Boolean = false) {
+        if (!active || signSharePhotoRequest?.isActive == true) return
+        val current = state.signShare
+        if (!force && current.photoInfo != LoadState.Idle) return
+        publishSignShare(current.copy(photoInfo = LoadState.Loading))
+        signSharePhotoRequest = scope.launch {
+            val result = try {
+                LoadState.Ready(shareApi().facePhoto())
+            } catch (error: StudyApiException) {
+                currentCoroutineContext().ensureActive()
+                if (!active) return@launch
+                if (error.problem == ApiProblem.SESSION_EXPIRED) {
+                    onSessionExpired(session)
+                    return@launch
+                }
+                LoadState.Failed(error.message, error.problem)
+            }
+            currentCoroutineContext().ensureActive()
+            if (!active) return@launch
+            publishSignShare(state.signShare.copy(photoInfo = result))
+        }
+    }
+
+    fun selectSignShareAccount(username: String) {
+        if (!active) return
+        val current = state.signShare
+        if (!current.formEditable) return
+        val account = (current.accounts as? LoadState.Ready)?.value?.firstOrNull { it.username == username } ?: return
+        if (!account.hasPassword) return
+        publishSignShare(current.copy(selectedUsername = username, message = null, messageIsError = false))
+    }
+
+    fun setSignShareTtl(text: String) {
+        if (!active) return
+        val current = state.signShare
+        if (!current.formEditable) return
+        publishSignShare(current.copy(ttlText = text.take(4), message = null, messageIsError = false))
+    }
+
+    fun setSignShareDynamicQr(enabled: Boolean) {
+        if (!active) return
+        val current = state.signShare
+        if (!current.formEditable) return
+        publishSignShare(current.copy(dynamicQr = enabled, message = null, messageIsError = false))
+    }
+
+    /** Keeps a picked photo in memory until the user explicitly starts a round. */
+    fun setSignSharePhoto(photo: SignSharePhoto?) {
+        if (!active) return
+        val current = state.signShare
+        if (!current.formEditable || current.readingPhoto) return
+        publishSignShare(current.copy(photo = photo, photoError = null, message = null, messageIsError = false))
+    }
+
+    fun readSignSharePhoto(reader: suspend () -> SignSharePhoto) {
+        if (!active) return
+        val current = state.signShare
+        if (!current.formEditable || current.readingPhoto) return
+        publishSignShare(current.copy(photo = null, readingPhoto = true, photoError = null))
+        signSharePhotoRead = scope.launch {
+            val photo = try {
+                reader()
+            } catch (error: Exception) {
+                currentCoroutineContext().ensureActive()
+                val message = (error as? StudyApiException)?.message ?: "无法读取所选照片，请重新选择。"
+                publishSignShare(state.signShare.copy(readingPhoto = false, photoError = message))
+                return@launch
+            }
+            currentCoroutineContext().ensureActive()
+            publishSignShare(state.signShare.copy(readingPhoto = false, photo = photo))
+        }
+    }
+
+    /** Starts one round. Returns false when a duplicate or invalid attempt was refused. */
+    fun createSignShareLink(): Boolean {
+        if (!active || signShareCreateRequest?.isActive == true) return false
+        val current = state.signShare
+        val account = current.selectedAccount ?: return false
+        if (!current.canCreate) return false
+        val ttl = current.ttlMinutes ?: return false
+        val dynamicQr = current.dynamicQr
+        val photo = current.photo
+        publishSignShare(current.copy(creating = true, message = null, messageIsError = false))
+        signShareCreateRequest = scope.launch {
+            var created: SignShareLink? = null
+            var failure: StudyApiException? = null
+            try {
+                created = shareApi().create(account.username, ttl, dynamicQr, photo)
+            } catch (error: StudyApiException) {
+                currentCoroutineContext().ensureActive()
+                if (!active) return@launch
+                if (error.problem == ApiProblem.SESSION_EXPIRED) {
+                    onSessionExpired(session)
+                    return@launch
+                }
+                failure = error
+            }
+            currentCoroutineContext().ensureActive()
+            if (!active) return@launch
+            val latest = state.signShare
+            // A reset or another round started meanwhile; this answer no longer belongs here.
+            if (!latest.creating || latest.link != null) return@launch
+            val link = created
+            if (failure == null && link != null) {
+                publishSignShare(
+                    latest.copy(
+                        creating = false,
+                        link = link,
+                        roundAccount = account,
+                        progress = null,
+                        photo = null,
+                        message = "帮签链接已生成，请交给在场同学，用微信扫码完成签到。",
+                        messageIsError = false,
+                    ),
+                )
+                signShareRateLimitUntil = null
+                scheduleSignShareExpiry(link)
+                if (photo != null) {
+                    signSharePhotoRequest?.cancel()
+                    loadSignSharePhotoInfo(force = true)
+                }
+                return@launch
+            }
+            val problem = failure ?: StudyApiException(ApiProblem.INVALID_RESPONSE)
+            val unconfirmed = problem.problem in setOf(
+                ApiProblem.UNCONFIRMED_WRITE, ApiProblem.SERVER, ApiProblem.INVALID_RESPONSE,
+            )
+            val text = when {
+                unconfirmed -> "创建请求可能已送达，结果尚未确认。请先核对，避免重复发起。"
+                problem.problem == ApiProblem.REQUEST_TOO_LARGE -> "照片超过 5 MB，请更换或移除后重试。"
+                problem.httpStatus == 403 -> "没有权限为该账号发起帮签。"
+                problem.httpStatus == 400 || problem.httpStatus == 422 -> "请求未通过校验，请核对账号和有效期后重试。"
+                problem.problem == ApiProblem.RATE_LIMITED -> "请求过于频繁，请稍后再试。"
+                else -> problem.message
+            }
+            publishSignShare(
+                latest.copy(creating = false, createUnconfirmed = unconfirmed, message = text, messageIsError = true),
+            )
+        }
+        return true
+    }
+
+    /** Revokes the current round. Returns false when no revoke was started. */
+    fun revokeSignShareLink(): Boolean {
+        if (!active || signShareRevokeRequest?.isActive == true) return false
+        val current = state.signShare
+        val link = current.link ?: return false
+        if (!current.canRevoke) return false
+        publishSignShare(current.copy(revoking = true, message = null, messageIsError = false))
+        signShareRevokeRequest = scope.launch {
+            val token = link.token
+            val failure: StudyApiException? = try {
+                shareApi().revoke(token)
+                null
+            } catch (error: StudyApiException) {
+                currentCoroutineContext().ensureActive()
+                if (!active) return@launch
+                if (error.problem == ApiProblem.SESSION_EXPIRED) {
+                    onSessionExpired(session)
+                    return@launch
+                }
+                error
+            }
+            currentCoroutineContext().ensureActive()
+            if (!active) return@launch
+            val latest = state.signShare
+            if (latest.link?.token != token) return@launch
+            when {
+                failure == null -> publishSignShare(
+                    latest.copy(revoking = false, revoked = true, message = "帮签链接已撤销。", messageIsError = false),
+                )
+                failure.httpStatus == 404 || failure.httpStatus == 410 -> publishSignShare(
+                    latest.copy(
+                        revoking = false,
+                        expired = failure.httpStatus == 404 || latest.expired,
+                        revoked = failure.httpStatus == 410,
+                        message = "帮签链接已失效。",
+                        messageIsError = false,
+                    ),
+                )
+                failure.httpStatus == 403 -> publishSignShare(
+                    latest.copy(revoking = false, message = "没有权限撤销这个帮签链接。", messageIsError = true),
+                )
+                else -> {
+                    // The write may or may not have happened: ask the server what the round looks like.
+                    publishSignShare(
+                        latest.copy(revoking = false, message = "暂未确认撤销结果，正在核对帮签状态。", messageIsError = true),
+                    )
+                    refreshSignShareStatus()
+                }
+            }
+        }
+        return true
+    }
+
+    private fun scheduleSignShareExpiry(link: SignShareLink) {
+        signShareExpiryRequest?.cancel()
+        signShareExpiryRequest = scope.launch {
+            while (active) {
+                val current = state.signShare
+                if (current.link?.token != link.token || current.expired || current.revoked || current.linkRejected) {
+                    return@launch
+                }
+                val remaining = Duration.between(Instant.now(), link.expiresAt)
+                if (remaining <= Duration.ZERO) {
+                    publishSignShare(current.copy(expired = true))
+                    return@launch
+                }
+                delay(minOf(remaining, Duration.ofMinutes(1)).toMillis().coerceAtLeast(1L))
+            }
+        }
+    }
+
+    fun refreshSignShareHistory() {
+        if (!active) return
+        val current = state.signShare
+        val token = current.link?.token ?: return
+        if (current.progress?.resultStatus != "success" || current.historyRefresh == LoadState.Loading ||
+            current.historyRefresh is LoadState.Ready
+        ) return
+        publishSignShare(current.copy(historyRefresh = LoadState.Loading))
+        signShareHistoryRequest = scope.launch {
+            while (active) {
+                val pending = chaoxingAttendanceRequest?.takeIf { it.isActive } ?: break
+                pending.join()
+            }
+            if (active && state.signShare.link?.token == token) {
+                loadChaoxingAttendance(force = true, signShareToken = token)
+            }
+        }
+    }
+
+    private fun signShareBackoffRemaining(): Long {
+        val limit = signShareRateLimitUntil ?: return 0L
+        if (limit.hasPassedNow()) return 0L
+        return (-limit.elapsedNow()).inWholeMilliseconds.coerceAtLeast(1L)
+    }
+
+    /** Returns the in-flight read so the poller schedules its next read after this one finishes. */
+    private fun refreshSignShareStatus(): Job? {
+        if (!active) return null
+        signShareStatusRequest?.takeIf { it.isActive }?.let { return it }
+        val current = state.signShare
+        val link = current.link ?: return null
+        if (!current.pollable || current.revoking || signShareBackoffRemaining() > 0) return null
+        return scope.launch {
+            val token = link.token
+            var progress: SignShareProgress? = null
+            var failure: StudyApiException? = null
+            try {
+                progress = shareApi().status(token)
+            } catch (error: StudyApiException) {
+                currentCoroutineContext().ensureActive()
+                if (!active) return@launch
+                if (error.problem == ApiProblem.SESSION_EXPIRED) {
+                    onSessionExpired(session)
+                    return@launch
+                }
+                failure = error
+            }
+            currentCoroutineContext().ensureActive()
+            if (!active) return@launch
+            val latest = state.signShare
+            // A late answer must not overwrite another round, a reset, or a revoke already confirmed.
+            if (latest.link?.token != token || latest.revoking || latest.revoked || latest.linkRejected) return@launch
+            val reported = progress
+            if (failure == null && reported != null) {
+                publishSignShare(
+                    latest.copy(
+                        progress = reported,
+                        expired = latest.expired || reported.status == "expired",
+                        revoked = reported.status == "revoked",
+                        message = null,
+                        messageIsError = false,
+                    ),
+                )
+                if (reported.resultStatus == "success" && latest.historyRefresh == LoadState.Idle) {
+                    refreshSignShareHistory()
+                }
+                return@launch
+            }
+            val problem = failure ?: StudyApiException(ApiProblem.INVALID_RESPONSE)
+            if (latest.isExpired && problem.httpStatus != 410) return@launch
+            when (problem.httpStatus) {
+                404 -> publishSignShare(
+                    latest.copy(expired = true, message = "帮签链接不存在或已过期，可新建帮签。", messageIsError = true),
+                )
+                410 -> publishSignShare(
+                    latest.copy(revoked = true, message = "帮签链接已被撤销。", messageIsError = false),
+                )
+                403 -> publishSignShare(
+                    latest.copy(
+                        linkRejected = true,
+                        message = "没有权限查看这个帮签链接。",
+                        messageIsError = true,
+                    ),
+                )
+                422 -> publishSignShare(
+                    latest.copy(
+                        linkRejected = true,
+                        message = "帮签请求未通过校验，请新建帮签。",
+                        messageIsError = true,
+                    ),
+                )
+                else -> if (problem.problem == ApiProblem.RATE_LIMITED) {
+                    signShareRateLimitUntil = TimeSource.Monotonic.markNow() + SIGN_SHARE_RATE_LIMITED_DELAY_MS.milliseconds
+                    publishSignShare(
+                        latest.copy(
+                            message = "查询过于频繁，已延后重试。",
+                            messageIsError = false,
+                        ),
+                    )
+                } else {
+                    // Transient failures keep the last progress and the still valid link.
+                    publishSignShare(
+                        latest.copy(message = "暂时无法查询帮签进度，稍后自动重试。", messageIsError = true),
+                    )
+                }
+            }
+        }.also { signShareStatusRequest = it }
+    }
+
+    /**
+     * Owns the single polling loop. The panel only reports whether it is in the foreground, so a
+     * recomposition, a rotation or a tab switch can never start a second poller, and a release from
+     * an effect that was already replaced cannot stop the loop a newer effect just started.
+     */
+    fun setSignSharePolling(foreground: Boolean) {
+        if (foreground) {
+            signShareForegroundHolders++
+        } else {
+            signShareForegroundHolders = (signShareForegroundHolders - 1).coerceAtLeast(0)
+        }
+        if (signShareForegroundHolders == 0) {
+            signSharePollRequest?.cancel()
+            signSharePollRequest = null
+            return
+        }
+        if (!active || signSharePollRequest?.isActive == true) return
+        signSharePollRequest = scope.launch {
+            while (isActive) {
+                if (state.signShare.pollable) {
+                    val backoff = signShareBackoffRemaining()
+                    if (backoff > 0) {
+                        delay(backoff)
+                        continue
+                    }
+                    refreshSignShareStatus()?.join()
+                    delay(maxOf(SIGN_SHARE_POLL_INTERVAL_MS, signShareBackoffRemaining()))
+                } else {
+                    // Nothing to read yet; keep the single loop alive for the next round.
+                    delay(1_000)
+                }
+            }
+        }
+    }
+
+    /** Clears the round so a new one can be created. Accounts and settings stay. */
+    fun resetSignShare() {
+        if (!active) return
+        signShareCreateRequest?.cancel()
+        signShareRevokeRequest?.cancel()
+        signShareStatusRequest?.cancel()
+        signSharePhotoRead?.cancel()
+        signShareExpiryRequest?.cancel()
+        signShareHistoryRequest?.cancel()
+        signShareRateLimitUntil = null
+        val current = state.signShare
+        publishSignShare(
+            SignShareState(
+                accounts = current.accounts,
+                selectedUsername = current.selectedAccount?.takeIf { it.hasPassword }?.username,
+                ttlText = current.ttlText,
+                dynamicQr = current.dynamicQr,
+                photoInfo = current.photoInfo,
+            ),
+        )
     }
 
     private suspend fun <T> loadAuthenticated(

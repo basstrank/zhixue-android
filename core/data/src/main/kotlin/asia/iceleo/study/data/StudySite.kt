@@ -10,6 +10,7 @@ enum class StudyPage(val title: String) {
     DASHBOARD("工作台"),
     CHAOXING_COURSES("学习通课程"),
     CHAOXING_ATTENDANCE("学习通签到记录"),
+    CHAOXING_SIGN_SHARE("代签"),
     ZHIHUISHU_COURSES("智慧树课程"),
     ICVE_COURSES("智慧职教课程"),
     ICVE_ATTENDANCE("智慧职教签到记录"),

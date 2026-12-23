@@ -8,6 +8,7 @@ import android.content.Intent
 import android.graphics.BitmapFactory
 import android.net.Uri
 import android.provider.OpenableColumns
+import android.util.LruCache
 import androidx.activity.compose.LocalActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
@@ -39,6 +40,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -50,6 +52,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.heading
@@ -69,9 +73,11 @@ import asia.iceleo.study.data.ContactItem
 import asia.iceleo.study.data.FEEDBACK_MAX_IMAGES
 import asia.iceleo.study.data.FEEDBACK_MAX_IMAGE_BYTES
 import asia.iceleo.study.data.FEEDBACK_MAX_TEXT
+import asia.iceleo.study.data.FeedbackDetails
 import asia.iceleo.study.data.FeedbackImageException
 import asia.iceleo.study.data.FeedbackRecord
 import asia.iceleo.study.data.FeedbackRecords
+import asia.iceleo.study.data.FeedbackReply
 import asia.iceleo.study.data.STUDY_ORIGIN
 import asia.iceleo.study.data.ShopField
 import asia.iceleo.study.data.ShopOrder
@@ -92,9 +98,12 @@ import java.net.HttpURLConnection
 import java.net.URI
 import java.util.Base64
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 
 @Composable
@@ -275,11 +284,21 @@ private fun FeedbackScreen(
     var revision by remember { mutableStateOf(0) }
     var contactRevision by remember { mutableStateOf(0) }
     var selectedRecord by rememberSaveable { mutableStateOf<String?>(null) }
-    val history = serviceState(revision, onSessionExpired, fetch = service::feedbackRecords)
+    var historyGeneration by remember { mutableIntStateOf(0) }
+    val history = serviceState(revision, onSessionExpired) {
+        val result = service.feedbackRecords()
+        currentCoroutineContext().ensureActive()
+        historyGeneration++
+        result
+    }
     val loadedHistory = (history as? LoadState.Ready)?.value
     var lastHistory by remember { mutableStateOf<FeedbackRecords?>(null) }
     LaunchedEffect(loadedHistory) { if (loadedHistory != null) lastHistory = loadedHistory }
     val visibleHistory = loadedHistory ?: lastHistory
+    val detailsGeneration = historyGeneration.takeIf { history is LoadState.Ready }
+    val detailRequests = remember(service) { Semaphore(permits = 2) }
+    // Replies are small, while a detail can contain several megabytes of inline screenshots.
+    val recentDetailImages = remember(service) { LruCache<FeedbackDetailKey, List<String>>(1) }
     val contacts = serviceState(contactRevision, onSessionExpired, fetch = service::contactInfo)
     val slots = FEEDBACK_MAX_IMAGES - attachments.size
     LaunchedEffect(sessionKey) { model.bind(sessionKey) }
@@ -409,7 +428,15 @@ private fun FeedbackScreen(
                 val recordKey = item.id.ifBlank { "record-$index" }
                 key(recordKey) {
                     val showDetails = selectedRecord == recordKey
-                    FeedbackRecordCard(item, showDetails) { selectedRecord = if (showDetails) null else recordKey }
+                    FeedbackRecordCard(
+                        record = item,
+                        expanded = showDetails,
+                        toggle = { selectedRecord = if (showDetails) null else recordKey },
+                        detailsGeneration = detailsGeneration,
+                        recentDetailImages = recentDetailImages,
+                        onSessionExpired = onSessionExpired,
+                        loadDetails = { id -> detailRequests.withPermit { service.feedbackDetails(id) } },
+                    )
                 }
             }
         }
@@ -421,24 +448,105 @@ private fun FeedbackScreen(
     }
 }
 
+private data class FeedbackDetailKey(val id: Long, val generation: Int)
+
 @Composable
-private fun FeedbackRecordCard(record: FeedbackRecord, expanded: Boolean, toggle: () -> Unit) {
+private fun FeedbackRecordCard(
+    record: FeedbackRecord,
+    expanded: Boolean,
+    toggle: () -> Unit,
+    detailsGeneration: Int?,
+    recentDetailImages: LruCache<FeedbackDetailKey, List<String>>,
+    onSessionExpired: () -> Unit,
+    loadDetails: suspend (Long) -> FeedbackDetails,
+) {
     val status = when (record.status) {
         "pending" -> "待处理"
         "replied" -> "已回复"
         "rewarded" -> "已奖赏"
         else -> record.status.ifBlank { "状态待更新" }
     }
-    ServiceCard {
+    val listedReplies = record.replies.filter { it.content.isNotBlank() }
+    val expectedReplies = maxOf(record.replyCount, if (record.status == "replied") 1 else 0)
+    val detailId = record.id.toLongOrNull()?.takeIf { it > 0 }
+    val detailKey = if (detailId != null && detailsGeneration != null) {
+        FeedbackDetailKey(detailId, detailsGeneration)
+    } else null
+    var isOnScreen by remember { mutableStateOf(false) }
+    var visibleFor by remember { mutableStateOf<FeedbackDetailKey?>(null) }
+    var fetchedReplies by remember { mutableStateOf(emptyList<FeedbackReply>()) }
+    var replyAttempt by remember { mutableStateOf<FeedbackDetailKey?>(null) }
+    var imageAttempt by remember { mutableStateOf<FeedbackDetailKey?>(null) }
+    var openedImages by remember { mutableStateOf<Pair<FeedbackDetailKey, List<String>>?>(null) }
+    val listedImagesIncomplete = record.images.size < record.imageCount
+    val cachedImages = when {
+        !expanded || !listedImagesIncomplete -> null
+        detailKey == null -> openedImages?.second
+        else -> openedImages?.takeIf { it.first == detailKey }?.second ?: recentDetailImages.get(detailKey)
+    }
+    val images = if (cachedImages != null && cachedImages.size >= record.images.size) cachedImages else record.images
+    val needsReplies = detailKey != null && listedReplies.size < expectedReplies && replyAttempt != detailKey
+    val needsImages =
+        detailKey != null && expanded && listedImagesIncomplete && cachedImages == null && imageAttempt != detailKey
+    val needsDetail = needsReplies || needsImages
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val expireSession by rememberUpdatedState(onSessionExpired)
+    val fetch by rememberUpdatedState(loadDetails)
+    val detailsExpanded by rememberUpdatedState(expanded)
+    LaunchedEffect(detailKey, isOnScreen) {
+        if (detailKey != null && isOnScreen) visibleFor = detailKey
+    }
+    LaunchedEffect(expanded, detailKey) {
+        if (!expanded) {
+            openedImages = null
+            imageAttempt = null
+        } else if (detailKey != null && openedImages?.first != detailKey) {
+            openedImages = recentDetailImages.get(detailKey)?.let { detailKey to it }
+        }
+    }
+    val wasVisible = detailKey != null && visibleFor == detailKey
+    LaunchedEffect(detailKey, needsDetail, wasVisible, lifecycle) {
+        // Moving through the viewport should not cancel and restart a detail already being read.
+        if (detailKey == null || !needsDetail || !wasVisible) return@LaunchedEffect
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            if (replyAttempt == detailKey && (!detailsExpanded || !listedImagesIncomplete ||
+                    imageAttempt == detailKey || openedImages?.first == detailKey ||
+                    recentDetailImages.get(detailKey) != null)
+            ) return@repeatOnLifecycle
+            try {
+                val detail = fetch(detailKey.id)
+                fetchedReplies = detail.replies.filter { it.content.isNotBlank() }
+                if (listedImagesIncomplete) {
+                    recentDetailImages.put(detailKey, detail.images)
+                    if (detailsExpanded) openedImages = detailKey to detail.images
+                }
+            } catch (error: StudyApiException) {
+                if (error.problem == ApiProblem.SESSION_EXPIRED) expireSession()
+                if (detailsExpanded) imageAttempt = detailKey
+            }
+            replyAttempt = detailKey
+        }
+    }
+    val readableReplies = if (listedReplies.size < expectedReplies && fetchedReplies.size >= listedReplies.size) {
+        fetchedReplies
+    } else listedReplies
+    val shownReplyCount = maxOf(record.replyCount, readableReplies.size)
+    ServiceCard(
+        modifier = if (detailId != null && (listedReplies.size < expectedReplies || listedImagesIncomplete)) {
+            Modifier.onGloballyPositioned {
+                isOnScreen = !it.boundsInWindow().isEmpty
+            }
+        } else Modifier,
+    ) {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             Text(record.content, Modifier.weight(1f), maxLines = if (expanded) Int.MAX_VALUE else 2,
                 overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleSmall)
             Text(status, color = MaterialTheme.colorScheme.primary)
         }
         RecordTime(record.createdAt)
-        if (record.replyCount > 0 || record.imageCount > 0) {
+        if (shownReplyCount > 0 || record.imageCount > 0) {
             Text(listOfNotNull(
-                "${record.replyCount} 条回复".takeIf { record.replyCount > 0 },
+                "${shownReplyCount} 条回复".takeIf { shownReplyCount > 0 },
                 "${record.imageCount} 张截图".takeIf { record.imageCount > 0 },
             ).joinToString(" · "), style = MaterialTheme.typography.bodySmall)
         }
@@ -448,22 +556,36 @@ private fun FeedbackRecordCard(record: FeedbackRecord, expanded: Boolean, toggle
                 Text("想法建议", style = MaterialTheme.typography.titleSmall)
                 Text(record.suggestion)
             }
-            record.images.forEachIndexed { index, source ->
+            images.forEachIndexed { index, source ->
                 key(source, index) {
                     ServiceImage(source, "反馈截图 ${index + 1}", Modifier.fillMaxWidth().heightIn(min = 96.dp, max = 270.dp)) {
                         loadServiceImage(source)
                     }
                 }
             }
-            if (record.replies.isNotEmpty()) {
-                HorizontalDivider()
-                Text("管理员回复", style = MaterialTheme.typography.titleSmall)
-                record.replies.forEach {
-                    Text(it.author.ifBlank { "管理员" }, style = MaterialTheme.typography.bodySmall)
-                    RecordTime(it.createdAt)
-                    Text(it.content)
-                }
+            if (images.size < record.imageCount) {
+                Text(
+                    if (needsImages) "正在读取截图…" else "截图暂不可用，可刷新反馈记录重试",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
             }
+        }
+        if (readableReplies.isNotEmpty()) {
+            HorizontalDivider()
+            Text("管理员回复", style = MaterialTheme.typography.titleSmall)
+            readableReplies.forEach {
+                Text(it.author.ifBlank { "管理员" }, style = MaterialTheme.typography.bodySmall)
+                RecordTime(it.createdAt)
+                Text(it.content)
+            }
+        }
+        if (readableReplies.size < expectedReplies) {
+            Text(
+                if (needsReplies) "正在读取回复…" else "回复正文暂不可用，可刷新反馈记录重试",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
         }
         TextButton(onClick = toggle) { Text(if (expanded) "收起详情" else "查看详情") }
     }
@@ -513,8 +635,8 @@ private fun ServiceHeading(title: String, refresh: () -> Unit) {
 }
 
 @Composable
-private fun ServiceCard(content: @Composable ColumnScope.() -> Unit) {
-    OutlinedCard(Modifier.fillMaxWidth()) {
+private fun ServiceCard(modifier: Modifier = Modifier, content: @Composable ColumnScope.() -> Unit) {
+    OutlinedCard(modifier.fillMaxWidth()) {
         Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp), content = content)
     }
 }

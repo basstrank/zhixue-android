@@ -14,6 +14,7 @@ import asia.iceleo.study.data.LearningPage
 import asia.iceleo.study.data.LearningPlatform
 import asia.iceleo.study.data.OfflineCourseCache
 import asia.iceleo.study.data.SavedStudySession
+import asia.iceleo.study.data.SignSharePhoto
 import asia.iceleo.study.data.StudyApi
 import asia.iceleo.study.data.StudyApiException
 import asia.iceleo.study.data.StudySession
@@ -245,6 +246,19 @@ internal class StudyViewModel @Inject constructor(
     fun dismissAttendanceSubmission(target: AttendanceTarget? = null) {
         learning?.dismissAttendanceSubmission(target)
     }
+
+    fun loadSignShareAccounts(force: Boolean = false) { learning?.loadSignShareAccounts(force) }
+    fun loadSignSharePhotoInfo(force: Boolean = false) { learning?.loadSignSharePhotoInfo(force) }
+    fun selectSignShareAccount(username: String) { learning?.selectSignShareAccount(username) }
+    fun setSignShareTtl(text: String) { learning?.setSignShareTtl(text) }
+    fun setSignShareDynamicQr(enabled: Boolean) { learning?.setSignShareDynamicQr(enabled) }
+    fun readSignSharePhoto(reader: suspend () -> SignSharePhoto) { learning?.readSignSharePhoto(reader) }
+    fun setSignSharePhoto(photo: SignSharePhoto?) { learning?.setSignSharePhoto(photo) }
+    fun createSignShareLink(): Boolean = learning?.createSignShareLink() == true
+    fun revokeSignShareLink(): Boolean = learning?.revokeSignShareLink() == true
+    fun refreshSignShareHistory() { learning?.refreshSignShareHistory() }
+    fun setSignSharePolling(foreground: Boolean) { learning?.setSignSharePolling(foreground) }
+    fun resetSignShare() { learning?.resetSignShare() }
 
     /** True while the activity still has an in-flight or unconfirmed submission. */
     fun blocksAttendance(target: AttendanceTarget): Boolean =

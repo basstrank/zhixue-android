@@ -25,6 +25,8 @@ data class LearningState(
      * release A, and an unrelated refresh cannot erase an unresolved write.
      */
     val pendingAttendance: Map<AttendanceKey, AttendanceSubmission> = emptyMap(),
+    /** Independent state of the single-account sign share round; never persisted. */
+    val signShare: SignShareState = SignShareState(),
 ) {
     fun catalog(platform: LearningPlatform): LoadState<List<CourseEntry>> =
         catalogs[platform] ?: LoadState.Idle

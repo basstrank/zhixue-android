@@ -1,0 +1,251 @@
+diff --git a/backend/app/services/feedback.py b/backend/app/services/feedback.py
+--- a/backend/app/services/feedback.py
++++ b/backend/app/services/feedback.py
+@@ -114,7 +114,8 @@
+     return items
+ 
+ 
+-def _row_to_public(row: dict[str, Any], with_images: bool = False) -> dict[str, Any]:
++def _row_to_public(row: dict[str, Any], with_images: bool = False, *,
++                   with_replies: bool = False) -> dict[str, Any]:
+     images = row.get("images") or []
+     if isinstance(images, str):
+         try:
+@@ -127,6 +128,18 @@
+             replies = json.loads(replies)
+         except (TypeError, ValueError):
+             replies = []
++    if with_replies:
++        replies = [
++            {
++                "admin": reply.get("admin") or "管理员",
++                "content": reply["content"],
++                "created_at": reply.get("created_at"),
++            }
++            for reply in (replies if isinstance(replies, list) else [])
++            if isinstance(reply, dict)
++            and isinstance(reply.get("content"), str)
++            and reply["content"].strip()
++        ]
+     out: dict[str, Any] = {
+         "id": row["id"],
+         "user_id": str(row.get("user_id") or ""),
+@@ -140,9 +153,10 @@
+     }
+     if with_images:
+         out["images"] = list(images)
+-        out["replies"] = list(replies)
+     else:
+         out["image_count"] = len(images)
++    if with_images or with_replies:
++        out["replies"] = list(replies)
+     return out
+ 
+ 
+@@ -198,7 +212,7 @@
+         )
+         rows = cur.fetchall()
+     return {
+-        "items": [_row_to_public(r) for r in rows],
++        "items": [_row_to_public(r, with_replies=True) for r in rows],
+         "total": total,
+     }
+ 
+@@ -258,7 +272,8 @@
+         raise ValueError("回复内容过长（最多 2000 字）")
+     ensure_tables()
+     with get_db_session() as conn, conn.cursor() as cur:
+-        cur.execute("SELECT * FROM user_feedback WHERE id=%s", (feedback_id,))
++        # Read the latest reply array under the same row lock as the update.
++        cur.execute("SELECT * FROM user_feedback WHERE id=%s FOR UPDATE", (feedback_id,))
+         row = cur.fetchone()
+         if not row:
+             raise ValueError("反馈不存在")
+diff --git a/backend/tests/unit/test_feedback_replies.py b/backend/tests/unit/test_feedback_replies.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/unit/test_feedback_replies.py
+@@ -0,0 +1,183 @@
++import json
++from concurrent.futures import ThreadPoolExecutor
++from contextlib import contextmanager
++from copy import deepcopy
++from threading import Barrier, Lock
++
++import pytest
++from fastapi import FastAPI, Header, HTTPException
++from fastapi.testclient import TestClient
++
++from app.api.v1.feedback import router
++from app.dependencies import get_current_user_id
++from app.services import feedback
++
++
++class FeedbackCursor:
++    def __init__(self, rows):
++        self.rows = rows
++
++    def __enter__(self):
++        return self
++
++    def __exit__(self, *exc):
++        pass
++
++    def cursor(self):
++        return self
++
++    def execute(self, query, params):
++        if "WHERE id=%s AND user_id=%s" in query:
++            feedback_id, user_id = params
++            self.result = [
++                row for row in self.rows if row["id"] == feedback_id and row["user_id"] == user_id
++            ]
++        elif "SELECT count(*)" in query and "WHERE user_id=%s" in query:
++            (user_id,) = params
++            self.result = [{"n": sum(row["user_id"] == user_id for row in self.rows)}]
++        elif "WHERE user_id=%s" in query and "LIMIT %s OFFSET %s" in query:
++            user_id, limit, offset = params
++            self.result = [row for row in self.rows if row["user_id"] == user_id][offset:offset + limit]
++        else:
++            raise AssertionError(f"Expected a feedback query scoped to the signed-in account: {query}")
++
++    def fetchone(self):
++        return self.result[0] if self.result else None
++
++    def fetchall(self):
++        return self.result
++
++
++@pytest.fixture
++def client(monkeypatch):
++    rows = [
++        {
++            "id": 19,
++            "user_id": "owner",
++            "status": "replied",
++            "content": "反馈原文",
++            "images": ["data:image/png;base64,AAAA"],
++            "reward_points": 5,
++            "replies": json.dumps([
++                {"admin": "客服", "content": "收到。", "created_at": "2026-12-23T08:00:00Z", "internal": "omit"},
++                {"admin": "", "content": "已修复。\n请重试。", "created_at": "2026-12-23T09:00:00Z"},
++                {"content": " \n "},
++                None,
++            ]),
++        },
++        {"id": 18, "user_id": "owner", "status": "pending", "replies": []},
++        {"id": 41, "user_id": "other", "status": "replied", "replies": [{"content": "另一个账号的回复"}]},
++    ]
++
++    @contextmanager
++    def session():
++        yield FeedbackCursor(rows)
++
++    def user_id(authorization: str | None = Header(default=None)):
++        if authorization == "Bearer fixture-owner":
++            return "owner"
++        if authorization == "Bearer fixture-other":
++            return "other"
++        raise HTTPException(status_code=401)
++
++    monkeypatch.setattr(feedback, "ensure_tables", lambda: True)
++    monkeypatch.setattr(feedback, "get_db_session", session)
++    app = FastAPI()
++    app.include_router(router, prefix="/api/v1/feedback")
++    app.dependency_overrides[get_current_user_id] = user_id
++    with TestClient(app) as test_client:
++        yield test_client
++
++
++def test_my_feedback_lists_all_readable_replies_without_screenshot_payload(client):
++    response = client.get("/api/v1/feedback?limit=50", headers={"Authorization": "Bearer fixture-owner"})
++    assert response.status_code == 200
++    body = response.json()
++    assert body["total"] == 2
++    replied, pending = body["items"]
++    assert replied["id"] == 19
++    assert replied["content"] == "反馈原文"
++    assert replied["reward_points"] == 5
++    assert replied["image_count"] == 1
++    assert "images" not in replied
++    assert replied["replies"] == [
++        {"admin": "客服", "content": "收到。", "created_at": "2026-12-23T08:00:00Z"},
++        {"admin": "管理员", "content": "已修复。\n请重试。", "created_at": "2026-12-23T09:00:00Z"},
++    ]
++    assert replied["reply_count"] == len(replied["replies"])
++    assert pending["id"] == 18
++    assert pending["replies"] == []
++    assert pending["reply_count"] == 0
++
++
++def test_my_feedback_keeps_existing_pagination(client):
++    response = client.get("/api/v1/feedback?limit=1&offset=1", headers={"Authorization": "Bearer fixture-owner"})
++    assert response.status_code == 200
++    assert response.json()["total"] == 2
++    assert [item["id"] for item in response.json()["items"]] == [18]
++
++
++def test_feedback_replies_are_only_available_to_the_signed_in_owner(client):
++    assert client.get("/api/v1/feedback").status_code == 401
++    assert client.get("/api/v1/feedback/19").status_code == 401
++    other = {"Authorization": "Bearer fixture-other"}
++    result = client.get("/api/v1/feedback", headers=other)
++    assert result.status_code == 200
++    assert [item["id"] for item in result.json()["items"]] == [41]
++    assert client.get("/api/v1/feedback/19", headers=other).status_code == 404
++    result = client.get("/api/v1/feedback/19", headers={"Authorization": "Bearer fixture-owner"})
++    assert result.status_code == 200
++    assert result.json()["replies"][0]["content"] == "收到。"
++
++
++def test_concurrent_admin_replies_keep_both_new_entries(monkeypatch):
++    stored = {"id": 19, "replies": [{"content": "原有回复"}]}
++    row_lock = Lock()
++    data_lock = Lock()
++    unlocked_reads = Barrier(2, timeout=5)
++
++    class TransactionCursor(FeedbackCursor):
++        locked = False
++
++        def execute(self, query, params):
++            if query.startswith("SELECT * FROM user_feedback WHERE id=%s"):
++                assert params == (19,)
++                if "FOR UPDATE" in query:
++                    self.locked = row_lock.acquire(timeout=5)
++                    assert self.locked
++                with data_lock:
++                    self.result = [deepcopy(stored)]
++                if not self.locked:
++                    # Without a row lock both transactions read the same array before either writes.
++                    unlocked_reads.wait()
++            elif "UPDATE user_feedback SET replies=%s" in query:
++                assert params[2] == 19
++                with data_lock:
++                    stored["replies"] = deepcopy(params[0].adapted)
++            else:
++                raise AssertionError(f"Unexpected administrator reply query: {query}")
++
++    @contextmanager
++    def session():
++        transaction = TransactionCursor([])
++        try:
++            yield transaction
++        finally:
++            if transaction.locked:
++                row_lock.release()
++
++    monkeypatch.setattr(feedback, "ensure_tables", lambda: True)
++    monkeypatch.setattr(feedback, "get_db_session", session)
++    with ThreadPoolExecutor(max_workers=2) as executor:
++        requests = [
++            executor.submit(feedback.admin_reply, 19, "客服", body)
++            for body in ("第一位客服的回复", "第二位客服的回复")
++        ]
++        counts = [request.result(timeout=8)["reply_count"] for request in requests]
++
++    assert sorted(counts) == [2, 3]
++    assert {reply["content"] for reply in stored["replies"]} == {
++        "原有回复",
++        "第一位客服的回复",
++        "第二位客服的回复",
++    }
