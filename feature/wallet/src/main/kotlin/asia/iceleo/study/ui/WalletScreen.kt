@@ -15,6 +15,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
@@ -24,6 +25,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -40,6 +42,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import asia.iceleo.study.data.ApiProblem
 import asia.iceleo.study.data.PointsEntry
+import asia.iceleo.study.data.RechargeCheckout
 import asia.iceleo.study.data.RechargeOrder
 import asia.iceleo.study.data.StudyApiException
 import kotlinx.coroutines.currentCoroutineContext
@@ -56,8 +59,9 @@ fun WalletScreen(
     onSessionExpired: () -> Unit = {},
     retryLedger: () -> Unit = refresh,
     retryOrders: () -> Unit = refresh,
+    ordersTab: MutableState<Boolean> = rememberSaveable { mutableStateOf(false) },
 ) {
-    var showOrders by rememberSaveable { mutableStateOf(false) }
+    var showOrders by ordersTab
     var selectedOrder by remember { mutableStateOf<RechargeOrder?>(null) }
     var refreshedOrders by remember(history.orders) { mutableStateOf(emptyMap<String, RechargeOrder>()) }
     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
@@ -206,13 +210,15 @@ private const val RECHARGE_STATUS_INTERVAL_MS = 3_000L
 private const val RECHARGE_STATUS_CHECK_LIMIT = 10
 
 @Composable
-private fun RechargeOrderDialog(
+internal fun RechargeOrderDialog(
     initialOrder: RechargeOrder,
     lookupOrder: (suspend (String) -> RechargeOrder?)?,
     onOrderUpdated: (RechargeOrder) -> Unit,
     onPaid: () -> Unit,
     onSessionExpired: () -> Unit,
     onDismiss: () -> Unit,
+    checkout: RechargeCheckout? = null,
+    openCheckout: (String) -> Boolean = { false },
 ) {
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val lookupLatest by rememberUpdatedState(lookupOrder)
@@ -225,6 +231,9 @@ private fun RechargeOrderDialog(
     var attempts by remember(checkRound) { mutableIntStateOf(0) }
     var inFlight by remember(checkRound) { mutableStateOf(false) }
     var problem by remember(checkRound) { mutableStateOf<String?>(null) }
+    var opened by remember(initialOrder.number) { mutableStateOf(false) }
+    var launchFailed by remember(initialOrder.number) { mutableStateOf(false) }
+    var verified by remember(initialOrder.number) { mutableStateOf(false) }
     val canLookup = lookupOrder != null && initialOrder.number.isNotBlank()
     val manual = checkRound > 0
 
@@ -234,8 +243,14 @@ private fun RechargeOrderDialog(
     LaunchedEffect(lifecycle, initialOrder.number, canLookup, checkRound) {
         if (!canLookup) return@LaunchedEffect
         lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            // Returning from the cashier never proves payment. Start a fresh server check.
+            if (checkout != null && !order.rechargeStatus.terminal) {
+                attempts = 0
+                problem = null
+                verified = false
+            }
             while (canCheckAgain()) {
-                if (!manual || attempts > 0) delay(RECHARGE_STATUS_INTERVAL_MS)
+                if ((!manual && checkout == null) || attempts > 0) delay(RECHARGE_STATUS_INTERVAL_MS)
                 val lookup = lookupLatest ?: break
                 inFlight = true
                 attempts++
@@ -243,6 +258,13 @@ private fun RechargeOrderDialog(
                     val latest = lookup(initialOrder.number)
                     currentCoroutineContext().ensureActive()
                     if (latest != null && latest.number == initialOrder.number) {
+                        if (checkout != null && (latest.amountYuan.compareTo(initialOrder.amountYuan) != 0 ||
+                                latest.totalPoints?.compareTo(checkNotNull(initialOrder.totalPoints)) != 0)
+                        ) {
+                            problem = "订单金额或点数已变更，请关闭后查看充值记录。"
+                            break
+                        }
+                        verified = true
                         val justPaid = latest.rechargeStatus == RechargeStatus.PAID &&
                             order.rechargeStatus != RechargeStatus.PAID
                         order = latest
@@ -269,7 +291,14 @@ private fun RechargeOrderDialog(
     val checking = canLookup && (inFlight || canCheckAgain())
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("充值订单详情") },
+        title = {
+            Text(when {
+                checkout == null -> "充值订单详情"
+                order.rechargeStatus == RechargeStatus.PAID -> "充值成功"
+                opened -> "确认到账"
+                else -> "确认充值"
+            })
+        },
         text = {
             Column(
                 Modifier.verticalScroll(rememberScrollState()),
@@ -285,7 +314,34 @@ private fun RechargeOrderDialog(
                 )
                 Text("金额 ${order.amountYuan.toPlainString()} 元")
                 order.totalPoints?.let { Text("${it.toPlainString()} R 点") }
-                if (order.createdAt.isBlank()) Text("创建时间未提供") else RecordTime(order.createdAt, "创建时间")
+                if (order.createdAt.isNotBlank()) RecordTime(order.createdAt, "创建时间")
+                else if (checkout == null) Text("创建时间未提供")
+                if (checkout != null && order.rechargeStatus == RechargeStatus.PENDING) {
+                    val link = checkout.paymentUrl
+                    if (link == null) {
+                        Text("在线收银台暂不可用，请凭订单号联系客服。")
+                    } else {
+                        Text("支付方式  ${checkout.method.label}")
+                        Text(
+                            if (opened) "如果已付款，请等待到账确认，勿重复付款。"
+                            else "将在收银台完成付款。付款后请返回知学查看到账结果。",
+                            style = MaterialTheme.typography.bodyMedium,
+                        )
+                        if (launchFailed) Text("无法打开收银台，请检查浏览器后重试。", color = MaterialTheme.colorScheme.error)
+                        if (!opened || !checking) {
+                            Button(
+                                onClick = {
+                                    launchFailed = !openCheckout(link)
+                                    if (!launchFailed) opened = true
+                                },
+                                enabled = verified && problem == null && !inFlight,
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Text(if (opened) "继续支付" else "前往支付 ¥${order.amountYuan.toPlainString()}")
+                            }
+                        }
+                    }
+                }
                 val detail = when {
                     problem != null -> problem
                     checking -> "正在查询订单状态"

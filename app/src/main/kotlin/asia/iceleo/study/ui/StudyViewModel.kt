@@ -15,6 +15,8 @@ import asia.iceleo.study.data.DashboardTaskStatus
 import asia.iceleo.study.data.LearningPage
 import asia.iceleo.study.data.LearningPlatform
 import asia.iceleo.study.data.OfflineCourseCache
+import asia.iceleo.study.data.PaymentMethod
+import asia.iceleo.study.data.RechargeTier
 import asia.iceleo.study.data.SavedStudySession
 import asia.iceleo.study.data.SignSharePhoto
 import asia.iceleo.study.data.StudyApi
@@ -220,6 +222,8 @@ internal class StudyViewModel @Inject constructor(
     fun refreshWalletLedger() { wallet?.refreshWalletLedger() }
     fun refreshWalletOrders() { wallet?.refreshWalletOrders() }
     fun loadRechargeTiers() { wallet?.loadRechargeTiers() }
+    fun startRecharge(tier: RechargeTier, method: PaymentMethod) { wallet?.startRecharge(tier, method) }
+    fun closeCheckout() { wallet?.closeCheckout() }
     fun redeemPoints(code: String) { wallet?.redeemPoints(code) }
     fun clearRedemptionResult() { wallet?.clearRedemptionResult() }
     suspend fun lookupOrder(number: String) = wallet?.lookupOrder(number)

@@ -1,12 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <integer name="update_announcement_version">19</integer>
+    <integer name="update_announcement_version">20</integer>
     <string name="update_announcement_title">更新公告</string>
     <string name="update_announcement_version_label">知学 %1$s</string>
     <string name="update_announcement_confirm">知道了</string>
     <string-array name="update_announcement_notes">
-        <item>刷课任务完成后，点击提醒即可查看学习详情。</item>
-        <item>点右上角的铃铛进入消息中心，可查看历史消息和一键全部已读。</item>
-        <item>在消息中心开启系统通知后，应用会定期在后台检查任务进度。省电设置可能延迟提醒。</item>
+        <item>在「R 点钱包」中选择「充值与兑换」，可查看套餐、赠送点数和支付方式。</item>
+        <item>核对订单后前往收银台付款，返回知学即可查询到账状态。也可以继续使用兑换码。</item>
     </string-array>
 </resources>

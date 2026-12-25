@@ -195,8 +195,13 @@ class StudyApi(
         }
     }
 
-    suspend fun rechargeOrders(token: String): List<RechargeOrder> {
-        val response = request("/points/orders?limit=10", token = token)
+    suspend fun rechargeOrders(token: String): List<RechargeOrder> = rechargeOrders(token, limit = 10)
+
+    suspend fun rechargeOrder(token: String, number: String): RechargeOrder? =
+        rechargeOrders(token, limit = 100).firstOrNull { it.number == number }
+
+    private suspend fun rechargeOrders(token: String, limit: Int): List<RechargeOrder> {
+        val response = request("/points/orders?limit=$limit", token = token)
         return readRecordItems(response).map { entry ->
             RechargeOrder(
                 number = (entry.opt("order_no") as? String).orEmpty(),
@@ -671,7 +676,7 @@ private fun readRecordItems(payload: Any): List<JSONObject> {
     }
 }
 
-private fun readAmount(raw: Any?): BigDecimal {
+internal fun readAmount(raw: Any?): BigDecimal {
     val amount = when (raw) {
         is Number, is String -> raw.toString().toBigDecimalOrNull()
         else -> null

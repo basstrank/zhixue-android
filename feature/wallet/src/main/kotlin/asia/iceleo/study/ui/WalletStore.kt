@@ -1,12 +1,17 @@
 package asia.iceleo.study.ui
 
 import asia.iceleo.study.data.ApiProblem
+import asia.iceleo.study.data.PaymentMethod
 import asia.iceleo.study.data.PointsEntry
+import asia.iceleo.study.data.RechargeCheckout
 import asia.iceleo.study.data.RechargeOrder
 import asia.iceleo.study.data.RechargeTier
 import asia.iceleo.study.data.StudyApi
 import asia.iceleo.study.data.StudyApiException
 import asia.iceleo.study.data.StudySession
+import asia.iceleo.study.data.canPayOnline
+import asia.iceleo.study.data.createRecharge
+import asia.iceleo.study.data.paymentMethods
 import java.math.BigDecimal
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -30,8 +35,16 @@ data class WalletHistory(
 data class RechargeState(
     val tiers: LoadState<List<RechargeTier>> = LoadState.Idle,
     val redemption: LoadState<BigDecimal> = LoadState.Idle,
+    val methods: LoadState<List<PaymentMethod>> = LoadState.Idle,
+    val checkout: LoadState<RechargeCheckout> = LoadState.Idle,
 ) {
-    fun acceptsCode(code: String): Boolean = redemption == LoadState.Idle && code.isNotBlank()
+    fun acceptsCode(code: String): Boolean =
+        redemption == LoadState.Idle && code.isNotBlank() && checkout != LoadState.Loading
+
+    fun canCreate(tier: RechargeTier, method: PaymentMethod): Boolean =
+        checkout == LoadState.Idle && redemption != LoadState.Loading && tier.canPayOnline &&
+            tier in (tiers as? LoadState.Ready)?.value.orEmpty() &&
+            method in (methods as? LoadState.Ready)?.value.orEmpty()
 }
 
 class WalletStore(
@@ -48,6 +61,8 @@ class WalletStore(
     private var ordersRequest: Job? = null
     private var orderLookup: Job? = null
     private var tiersRequest: Job? = null
+    private var methodsRequest: Job? = null
+    private var checkoutRequest: Job? = null
     private var redemptionRequest: Job? = null
 
     fun refreshBalance(force: Boolean = false) {
@@ -77,8 +92,7 @@ class WalletStore(
         orderLookup?.cancel()
         orderLookup = lookup
         try {
-            val orders = api.rechargeOrders(session.accessToken)
-            orders.firstOrNull { it.number == number }
+            api.rechargeOrder(session.accessToken, number)
         } finally {
             if (orderLookup === lookup) orderLookup = null
         }
@@ -88,6 +102,23 @@ class WalletStore(
         tiersRequest = load(tiersRequest, request = api::rechargeTiers) {
             copy(recharge = recharge.copy(tiers = it))
         }
+        methodsRequest = load(methodsRequest, request = api::paymentMethods) {
+            copy(recharge = recharge.copy(methods = it))
+        }
+    }
+
+    fun startRecharge(tier: RechargeTier, method: PaymentMethod) {
+        if (!state.recharge.canCreate(tier, method)) return
+        checkoutRequest = load(
+            previous = checkoutRequest,
+            request = { token -> api.createRecharge(token, tier, method) },
+            onResult = { refreshWalletOrders(force = true) },
+        ) { copy(recharge = recharge.copy(checkout = it)) }
+    }
+
+    fun closeCheckout() {
+        if (cancelled || state.recharge.checkout == LoadState.Loading) return
+        publish(state.copy(recharge = state.recharge.copy(checkout = LoadState.Idle)))
     }
 
     fun redeemPoints(code: String) {
@@ -118,6 +149,8 @@ class WalletStore(
         ordersRequest?.cancel()
         orderLookup?.cancel()
         tiersRequest?.cancel()
+        methodsRequest?.cancel()
+        checkoutRequest?.cancel()
         redemptionRequest?.cancel()
     }
 

@@ -8,6 +8,7 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
+import android.os.Bundle
 import android.provider.Settings
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -59,6 +60,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import androidx.core.net.toUri
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -211,6 +213,7 @@ internal fun SignedInApp(
     onNotificationHandled: () -> Unit = {},
 ) {
     val nav = rememberNavController()
+    val ordersTab = rememberSaveable(state.session.localId) { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
     val notifications by model.notifications.collectAsStateWithLifecycle()
@@ -312,10 +315,13 @@ internal fun SignedInApp(
         }
         onNotificationHandled()
     }
-    val openPage: (StudyPage) -> Unit = remember(nav, openStudyPage) {
+    val openPage: (StudyPage) -> Unit = remember(nav, openStudyPage, ordersTab) {
         { page ->
             when (page) {
-                StudyPage.WALLET -> nav.navigate(WALLET) { launchSingleTop = true }
+                StudyPage.WALLET -> {
+                    ordersTab.value = false
+                    nav.navigate(WALLET) { launchSingleTop = true }
+                }
                 StudyPage.ANNOUNCEMENTS -> nav.navigate(ANNOUNCEMENTS) { launchSingleTop = true }
                 StudyPage.DASHBOARD -> nav.navigate(MainTab.DASHBOARD.route) {
                     popUpTo(nav.graph.findStartDestination().id)
@@ -557,6 +563,7 @@ internal fun SignedInApp(
                 }
                 LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { refresh() }
                 WalletScreen(
+                    ordersTab = ordersTab,
                     balance = latestState.balance,
                     history = latestState.wallet,
                     refresh = refresh,
@@ -571,12 +578,33 @@ internal fun SignedInApp(
                 )
             }
             composable(RECHARGE) {
-                LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { model.loadRechargeTiers() }
+                val session = latestState.session
+                val refresh = {
+                    model.refreshBalance(force = true)
+                    model.refreshWallet()
+                }
+                LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
+                    model.loadRechargeTiers()
+                    model.refreshBalance(force = true)
+                }
                 RechargeScreen(
                     state = latestState.recharge,
+                    balance = latestState.balance,
                     refreshTiers = model::loadRechargeTiers,
                     clearRedemption = model::clearRedemptionResult,
                     redeem = model::redeemPoints,
+                    refreshBalance = { model.refreshBalance(force = true) },
+                    openOrders = {
+                        ordersTab.value = true
+                        if (nav.previousBackStackEntry?.destination?.route == WALLET) nav.popBackStack()
+                        else nav.navigate(WALLET) { popUpTo(RECHARGE) { inclusive = true } }
+                    },
+                    startRecharge = model::startRecharge,
+                    closeCheckout = model::closeCheckout,
+                    lookupOrder = model::lookupOrder,
+                    onPaid = refresh,
+                    onSessionExpired = { model.expireSession(session) },
+                    openCheckout = { url -> context.openPaymentPage(url) },
                 )
             }
             composable(PREVIOUS_CHAOXING_LOGIN) {
@@ -743,6 +771,19 @@ internal fun SignedInApp(
             }
         }
     }
+}
+
+/** Ask a supporting browser for a Custom Tab. Only the signed cashier URL leaves the app. */
+private fun Context.openPaymentPage(url: String): Boolean = try {
+    val intent = Intent(Intent.ACTION_VIEW, url.toUri())
+        .addCategory(Intent.CATEGORY_BROWSABLE)
+        .putExtras(Bundle().apply { putBinder("android.support.customtabs.extra.SESSION", null) })
+    startActivity(intent)
+    true
+} catch (_: ActivityNotFoundException) {
+    false
+} catch (_: SecurityException) {
+    false
 }
 
 private fun LearningPage.courseTaskSource(): DashboardTaskSource? =
