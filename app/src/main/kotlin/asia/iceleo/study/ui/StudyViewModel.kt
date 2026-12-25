@@ -9,7 +9,9 @@ import asia.iceleo.study.data.AttendanceTarget
 import asia.iceleo.study.data.CourseContent
 import asia.iceleo.study.data.CourseTaskOptions
 import asia.iceleo.study.data.CourseTaskRepository
+import asia.iceleo.study.data.DashboardTask
 import asia.iceleo.study.data.DashboardTaskSource
+import asia.iceleo.study.data.DashboardTaskStatus
 import asia.iceleo.study.data.LearningPage
 import asia.iceleo.study.data.LearningPlatform
 import asia.iceleo.study.data.OfflineCourseCache
@@ -19,8 +21,11 @@ import asia.iceleo.study.data.StudyApi
 import asia.iceleo.study.data.StudyApiException
 import asia.iceleo.study.data.StudySession
 import asia.iceleo.study.data.StudySessionStore
+import asia.iceleo.study.notify.NotificationCenter
+import asia.iceleo.study.notify.TaskCompletion
 import dagger.hilt.android.lifecycle.HiltViewModel
 import javax.inject.Inject
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
@@ -39,9 +44,12 @@ internal class StudyViewModel @Inject constructor(
     val api: StudyApi = StudyApi(),
     private val courseCache: OfflineCourseCache? = null,
     private val tasks: CourseTaskRepository = CourseTaskRepository(api, null),
+    private val notificationCenter: NotificationCenter? = null,
 ) : ViewModel() {
     private val mutableState = MutableStateFlow<SessionState>(SessionState.Preparing)
     val state = mutableState.asStateFlow()
+    private val mutableNotifications = MutableStateFlow(NotificationState())
+    val notifications = mutableNotifications.asStateFlow()
     private val signedIn get() = state.value as? SessionState.SignedIn
     private val sessionPersistenceLock = Mutex()
     private val accountEmailLock = Mutex()
@@ -50,6 +58,8 @@ internal class StudyViewModel @Inject constructor(
     private var announcementsRequest: Job? = null
     private var dashboardRequest: Job? = null
     private var courseStopRequest: Job? = null
+    private var notificationsRequest: Job? = null
+    private var notificationsVisible = false
     private val courseTaskCreationRequests = mutableMapOf<CourseTaskKey, Job>()
     private val logs = TaskLogLoader(
         viewModelScope, api,
@@ -290,7 +300,139 @@ internal class StudyViewModel @Inject constructor(
             } finally {
                 updateSignedIn { state -> state.copy(dashboardRefreshing = false) }
             }
+            // 任务状态刷新后立刻对一次通知：完成状态以主站任务记录为准。
+            refreshNotifications()
         }
+    }
+
+    fun setNotificationsVisible(visible: Boolean) {
+        notificationsVisible = visible
+        if (visible) refreshNotifications()
+    }
+
+    /** 权限和本地历史独立于网络请求，离线时也可以打开通知设置。 */
+    fun refreshNotifications() {
+        val current = signedIn ?: return
+        val center = notificationCenter ?: return
+        mutableNotifications.update {
+            it.copy(
+                systemNotificationsEnabled = center.systemNotificationsEnabled(),
+                needsPermission = center.needsPermissionRequest(),
+            )
+        }
+        if (notificationsRequest?.isActive == true) return
+        val owner = current.session.localId
+        notificationsRequest = viewModelScope.launch {
+            mutableNotifications.update { it.copy(loading = true, error = null) }
+            try {
+                if (notifications.value.items.isEmpty()) reloadNotifications(current, loading = true)
+                val pending = center.sync(current.session, owner, completionReports(current))
+                reloadNotifications(current)
+                if (pending.isNotEmpty() && notifications.value.banner == null) showNextBanner(current)
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: StudyApiException) {
+                val message = if (error.httpStatus == 404) "主站暂未开放消息服务，请稍后重试。" else error.message
+                notificationError(current, message)
+            } catch (_: Exception) {
+                notificationError(current, ApiProblem.NETWORK.message)
+            }
+        }
+    }
+
+    private fun notificationError(current: SessionState.SignedIn, message: String) {
+        if (isActiveSession(current.session)) {
+            mutableNotifications.update { it.copy(loading = false, error = message) }
+        }
+    }
+
+    private suspend fun showNextBanner(current: SessionState.SignedIn) {
+        val next = notificationCenter?.nextBanner(current.session.localId) {
+            notificationsVisible && isActiveSession(current.session) && notifications.value.banner == null
+        } ?: return
+        if (isActiveSession(current.session)) mutableNotifications.update { it.copy(banner = next) }
+    }
+
+    /** 标记一条通知已读，并同步到主站。 */
+    fun markNotificationRead(id: Long) {
+        val current = signedIn ?: return
+        val center = notificationCenter ?: return
+        if (id <= 0) return
+        viewModelScope.launch {
+            try {
+                center.markRead(current.session, current.session.localId, id)
+                reloadNotifications(current)
+            } catch (error: StudyApiException) {
+                notificationError(current, error.message)
+            }
+        }
+    }
+
+    /** 一键全部已读，并同步到主站。 */
+    fun markAllNotificationsRead() {
+        val current = signedIn ?: return
+        val center = notificationCenter ?: return
+        viewModelScope.launch {
+            try {
+                center.markAllRead(current.session, current.session.localId)
+                reloadNotifications(current)
+            } catch (error: StudyApiException) {
+                notificationError(current, error.message)
+            }
+        }
+    }
+
+    fun dismissNotificationBanner() {
+        mutableNotifications.update { it.copy(banner = null) }
+    }
+
+    private suspend fun reloadNotifications(state: SessionState.SignedIn, loading: Boolean = false) {
+        val center = notificationCenter ?: return
+        val owner = state.session.localId
+        val items = center.list(owner)
+        if (!isActiveSession(state.session)) return
+        mutableNotifications.update {
+            it.copy(
+                items = items,
+                unreadCount = items.count { item -> item.unread },
+                banner = it.banner?.takeIf { banner -> items.any { item -> item.id == banner.id && item.unread } },
+                loading = loading,
+                error = null,
+                systemNotificationsEnabled = center.systemNotificationsEnabled(),
+                needsPermission = center.needsPermissionRequest(),
+            )
+        }
+    }
+
+    /**
+     * 客户端看到已经完成的任务，用于补全主站记录里缺失的课程名。
+     *
+     * 主站会再核对一次任务实际状态，未完成的任务不会生成通知。
+     */
+    private fun completionReports(state: SessionState.SignedIn): List<TaskCompletion> =
+        state.dashboardTasks.values
+            .mapNotNull { (it as? LoadState.Ready)?.value }
+            .flatten()
+            .filter {
+                it.status == DashboardTaskStatus.COMPLETED &&
+                    it.id != null &&
+                    it.source != DashboardTaskSource.CHAOXING_ATTENDANCE
+            }
+            .mapNotNull { task ->
+                val id = task.id ?: return@mapNotNull null
+                val name = courseNameOf(state, task) ?: return@mapNotNull null
+                TaskCompletion(task.source, id, name, task.courseId.orEmpty())
+            }
+
+    private fun courseNameOf(state: SessionState.SignedIn, task: DashboardTask): String? {
+        val page = LearningPage.forName(task.source.page.name)
+        val courseId = task.courseId
+        if (page != null && !courseId.isNullOrBlank()) {
+            state.learning.course(page.platform, courseId)?.title
+                ?.takeIf(String::isNotBlank)
+                ?.let { return it }
+        }
+        return task.title.takeIf { it.isNotBlank() && it != task.source.title }
     }
 
     fun loadTaskLogs(source: DashboardTaskSource, taskId: String, more: Boolean = false, afterCurrent: Boolean = false) {
@@ -413,6 +555,9 @@ internal class StudyViewModel @Inject constructor(
         learning = null
         announcementsRequest?.cancel()
         dashboardRequest?.cancel()
+        notificationsRequest?.cancel()
+        notificationsVisible = false
+        mutableNotifications.value = NotificationState()
         logs.cancel()
         courseStopRequest?.cancel()
         val requests = courseTaskCreationRequests.values.toList()
@@ -426,6 +571,7 @@ internal class StudyViewModel @Inject constructor(
                 val receiptsCleared = tasks.clear(current.session)
                 sessionCleared && coursesCleared && receiptsCleared
             }
+            notificationCenter?.clearSystemNotifications()
             mutableState.value = SessionState.SignedOut(
                 email = current.email,
                 message = if (cleared) message else "无法清除设备上的登录缓存。",

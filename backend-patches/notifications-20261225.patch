@@ -1,0 +1,1223 @@
+diff --git a/app/services/notifications.py b/app/services/notifications.py
+new file mode 100644
+--- /dev/null
++++ b/app/services/notifications.py
+@@ -0,0 +1,685 @@
++"""刷课完成通知：检测、入库、读取与已读状态。
++
++规则（与产品需求一一对应）：
++
++- 只有任务记录的实际状态为 ``completed`` 才生成通知；暂停、取消、失败、进行中、
++  失联（orphaned）一律不生成。
++- 同一 ``(user_id, kind, source, task_id)`` 只保留一条记录，由数据库唯一约束兜底，
++  重复扫描或客户端重复上报都不会产生第二条通知。
++- 课程名动态取自任务记录；主站记录里拿不到课程名时（例如智慧树任务只保存
++  ``course_id``），先显示通用文案，客户端可在上报时补全课程名。
++- 所有读写都带 ``user_id`` 条件，不同用户之间互相看不到对方的通知。
++"""
++
++from __future__ import annotations
++
++import logging
++import sqlite3
++import threading
++from contextlib import contextmanager
++from dataclasses import dataclass
++from datetime import UTC, datetime
++from typing import Any, Iterator
++
++from app.config import settings
++from app.storage.base import _parse_datetime
++
++logger = logging.getLogger(__name__)
++
++NOTIFICATION_KIND = "course_task_completed"
++NOTIFICATION_TITLE = "刷课任务已完成"
++COMPLETED_STATUS = "completed"
++
++# 主站刷课任务类型 -> 客户端使用的来源名（与 Android DashboardTaskSource 一致）。
++# 签到、代签类任务不在此表内，只有刷课任务会触发完成通知。
++COURSE_TASK_KINDS: dict[str, str] = {
++    "chaoxing_learning": "CHAOXING",
++    "icve_learning": "ICVE",
++    "course": "ZHIHUISHU",
++    "ai-course": "ZHIHUISHU",
++}
++
++SOURCES = frozenset(COURSE_TASK_KINDS.values())
++
++DEFAULT_LIMIT = 50
++MAX_LIMIT = 100
++MAX_NAME_LENGTH = 200
++MAX_TASK_ID_LENGTH = 64
++MAX_COURSE_ID_LENGTH = 128
++MAX_TOKEN_LENGTH = 512
++MAX_PROVIDER_LENGTH = 32
++MAX_DEVICE_LENGTH = 128
++
++_POSTGRES_DDL = (
++    """
++    CREATE TABLE IF NOT EXISTS user_notifications (
++        id BIGSERIAL PRIMARY KEY,
++        user_id VARCHAR(64) NOT NULL,
++        kind VARCHAR(32) NOT NULL,
++        source VARCHAR(32) NOT NULL,
++        task_id VARCHAR(64) NOT NULL,
++        course_id VARCHAR(128) NOT NULL DEFAULT '',
++        course_name VARCHAR(256) NOT NULL DEFAULT '',
++        title VARCHAR(128) NOT NULL,
++        body VARCHAR(512) NOT NULL,
++        completed_at TIMESTAMPTZ,
++        read_at TIMESTAMPTZ,
++        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
++        CONSTRAINT uq_user_notifications_task UNIQUE (user_id, kind, source, task_id)
++    )
++    """,
++    """
++    CREATE INDEX IF NOT EXISTS idx_user_notifications_user
++    ON user_notifications (user_id, created_at DESC, id DESC)
++    """,
++    """
++    CREATE TABLE IF NOT EXISTS user_push_tokens (
++        user_id VARCHAR(64) NOT NULL,
++        provider VARCHAR(32) NOT NULL,
++        token VARCHAR(512) NOT NULL,
++        device VARCHAR(128) NOT NULL DEFAULT '',
++        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
++        PRIMARY KEY (user_id, provider, token)
++    )
++    """,
++)
++
++_SQLITE_DDL = (
++    """
++    CREATE TABLE IF NOT EXISTS user_notifications (
++        id INTEGER PRIMARY KEY AUTOINCREMENT,
++        user_id TEXT NOT NULL,
++        kind TEXT NOT NULL,
++        source TEXT NOT NULL,
++        task_id TEXT NOT NULL,
++        course_id TEXT NOT NULL DEFAULT '',
++        course_name TEXT NOT NULL DEFAULT '',
++        title TEXT NOT NULL,
++        body TEXT NOT NULL,
++        completed_at TEXT,
++        read_at TEXT,
++        created_at TEXT NOT NULL,
++        UNIQUE (user_id, kind, source, task_id)
++    )
++    """,
++    """
++    CREATE INDEX IF NOT EXISTS idx_user_notifications_user
++    ON user_notifications (user_id, created_at DESC, id DESC)
++    """,
++    """
++    CREATE TABLE IF NOT EXISTS user_push_tokens (
++        user_id TEXT NOT NULL,
++        provider TEXT NOT NULL,
++        token TEXT NOT NULL,
++        device TEXT NOT NULL DEFAULT '',
++        updated_at TEXT NOT NULL,
++        PRIMARY KEY (user_id, provider, token)
++    )
++    """,
++)
++
++
++def notification_body(course_name: str) -> str:
++    """通知正文，课程名动态填入。"""
++    if not course_name:
++        return "您的课程已全部学习完成，点击查看学习详情。"
++    return f"您的《{course_name}》已全部学习完成，点击查看学习详情。"
++
++
++def _clean_text(value: Any, limit: int) -> str:
++    return str(value or "").strip()[:limit]
++
++
++def course_name_of(task: dict[str, Any]) -> str:
++    """从任务记录里取课程名，取不到返回空串。"""
++    progress = task.get("progress")
++    progress = progress if isinstance(progress, dict) else {}
++    for candidate in (
++        task.get("course_name"),
++        progress.get("current_course"),
++        progress.get("course_name"),
++        task.get("current_course"),
++    ):
++        name = _clean_text(candidate, MAX_NAME_LENGTH)
++        if name:
++            return name
++    return ""
++
++
++def course_id_of(task: dict[str, Any]) -> str:
++    return _clean_text(task.get("course_id"), MAX_COURSE_ID_LENGTH)
++
++
++def is_completed(task: dict[str, Any]) -> bool:
++    """以任务记录的实际状态为准：只有 completed 视为全部完成。"""
++    return _clean_text(task.get("status"), 32).lower() == COMPLETED_STATUS
++
++
++def _iso(value: Any) -> str:
++    if isinstance(value, datetime):
++        return value.astimezone(UTC).isoformat()
++    parsed = _parse_datetime(value) if isinstance(value, str) else None
++    return parsed.astimezone(UTC).isoformat() if parsed else _clean_text(value, 64)
++
++
++@dataclass(frozen=True)
++class Notification:
++    id: int
++    user_id: str
++    kind: str
++    source: str
++    task_id: str
++    course_id: str
++    course_name: str
++    title: str
++    body: str
++    completed_at: str
++    read_at: str
++    created_at: str
++
++    @property
++    def unread(self) -> bool:
++        return not self.read_at
++
++    def as_dict(self) -> dict[str, Any]:
++        return {
++            "id": self.id,
++            "kind": self.kind,
++            "source": self.source,
++            "task_id": self.task_id,
++            "course_id": self.course_id,
++            "course_name": self.course_name,
++            "title": self.title,
++            "body": self.body,
++            "completed_at": self.completed_at,
++            "read_at": self.read_at,
++            "created_at": self.created_at,
++            "unread": self.unread,
++        }
++
++
++class NotificationStore:
++    """``user_notifications`` 与 ``user_push_tokens`` 的读写。
++
++    与任务存储一致地支持 postgres 与 sqlite 两种后端；worker（http）模式不承载
++    用户通知，调用时抛错，由上层转成空结果。
++    """
++
++    def __init__(self) -> None:
++        self._init_lock = threading.Lock()
++        self._initialized = False
++
++    # ------------------------------------------------------------------ 连接
++
++    @property
++    def _postgres(self) -> bool:
++        return settings.STORAGE_BACKEND == "postgres"
++
++    def _sql(self, statement: str) -> str:
++        return statement if self._postgres else statement.replace("%s", "?")
++
++    def _timestamp(self, value: Any) -> Any:
++        """把时间统一成后端可接受的参数；无法解析时返回 None。"""
++        parsed = _parse_datetime(value) if isinstance(value, str) else value
++        if not isinstance(parsed, datetime):
++            return None
++        if parsed.tzinfo is None:
++            parsed = parsed.replace(tzinfo=UTC)
++        return parsed if self._postgres else parsed.astimezone(UTC).isoformat()
++
++    def _now(self) -> Any:
++        now = datetime.now(UTC)
++        return now if self._postgres else now.isoformat()
++
++    @contextmanager
++    def _connect(self) -> Iterator[Any]:
++        backend = settings.STORAGE_BACKEND
++        if backend == "postgres":
++            from app.db.session import get_db_session
++
++            with get_db_session() as conn:
++                cursor = conn.cursor()
++                try:
++                    yield cursor
++                finally:
++                    cursor.close()
++            return
++        if backend == "sqlite":
++            path = settings.SQLITE_PATH
++            if not path:
++                raise RuntimeError("STORAGE_BACKEND=sqlite requires SQLITE_PATH")
++            conn = sqlite3.connect(path)
++            conn.row_factory = sqlite3.Row
++            try:
++                cursor = conn.cursor()
++                try:
++                    yield cursor
++                finally:
++                    cursor.close()
++                conn.commit()
++            except Exception:
++                conn.rollback()
++                raise
++            finally:
++                conn.close()
++            return
++        raise RuntimeError(f"notifications unsupported storage backend: {backend}")
++
++    @staticmethod
++    def _row(value: Any) -> dict[str, Any]:
++        if value is None:
++            return {}
++        if isinstance(value, dict):
++            return dict(value)
++        return {key: value[key] for key in value.keys()}
++
++    def ensure_tables(self) -> bool:
++        if self._initialized:
++            return True
++        with self._init_lock:
++            if self._initialized:
++                return True
++            try:
++                with self._connect() as cursor:
++                    for statement in _POSTGRES_DDL if self._postgres else _SQLITE_DDL:
++                        cursor.execute(statement)
++                self._initialized = True
++                return True
++            except Exception:
++                logger.exception("notifications ensure_tables failed")
++                return False
++
++    # ------------------------------------------------------------------ 写入
++
++    def insert_if_absent(
++        self,
++        *,
++        user_id: str,
++        source: str,
++        task_id: str,
++        course_id: str,
++        course_name: str,
++        completed_at: Any,
++    ) -> Notification | None:
++        """写入一条通知。同一任务已存在时返回 None，绝不重复生成。"""
++        if not self.ensure_tables():
++            return None
++        try:
++            with self._connect() as cursor:
++                cursor.execute(
++                    self._sql(
++                        """
++                        INSERT INTO user_notifications
++                        (user_id, kind, source, task_id, course_id, course_name, title, body,
++                         completed_at, created_at)
++                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
++                        ON CONFLICT (user_id, kind, source, task_id) DO NOTHING
++                        """
++                    ),
++                    (
++                        user_id,
++                        NOTIFICATION_KIND,
++                        source,
++                        task_id,
++                        course_id,
++                        course_name,
++                        NOTIFICATION_TITLE,
++                        notification_body(course_name),
++                        self._timestamp(completed_at),
++                        self._now(),
++                    ),
++                )
++                if cursor.rowcount == 0:
++                    return None
++                cursor.execute(
++                    self._sql(
++                        """
++                        SELECT id, user_id, kind, source, task_id, course_id, course_name,
++                               title, body, completed_at, read_at, created_at
++                        FROM user_notifications
++                        WHERE user_id = %s AND kind = %s AND source = %s AND task_id = %s
++                        """
++                    ),
++                    (user_id, NOTIFICATION_KIND, source, task_id),
++                )
++                row = self._row(cursor.fetchone())
++        except Exception:
++            logger.exception("notifications insert failed: source=%s task_id=%s", source, task_id)
++            return None
++        return self._notification(row) if row else None
++
++    def fill_course_name(self, *, user_id: str, source: str, task_id: str, course_name: str) -> bool:
++        """仅在课程名为空时补全，已有的名称不会被覆盖。"""
++        if not self.ensure_tables():
++            return False
++        try:
++            with self._connect() as cursor:
++                cursor.execute(
++                    self._sql(
++                        """
++                        UPDATE user_notifications
++                        SET course_name = %s, body = %s
++                        WHERE user_id = %s AND kind = %s AND source = %s AND task_id = %s
++                          AND course_name = ''
++                        """
++                    ),
++                    (
++                        course_name,
++                        notification_body(course_name),
++                        user_id,
++                        NOTIFICATION_KIND,
++                        source,
++                        task_id,
++                    ),
++                )
++                return cursor.rowcount > 0
++        except Exception:
++            logger.exception("notifications fill course name failed: source=%s task_id=%s", source, task_id)
++            return False
++
++    def mark_read(self, user_id: str, notification_id: int) -> bool:
++        if not self.ensure_tables():
++            return False
++        try:
++            with self._connect() as cursor:
++                cursor.execute(
++                    self._sql(
++                        """
++                        UPDATE user_notifications SET read_at = %s
++                        WHERE id = %s AND user_id = %s AND read_at IS NULL
++                        """
++                    ),
++                    (self._now(), int(notification_id), user_id),
++                )
++                return cursor.rowcount > 0
++        except Exception:
++            logger.exception("notifications mark_read failed: id=%s", notification_id)
++            return False
++
++    def mark_all_read(self, user_id: str) -> int:
++        if not self.ensure_tables():
++            return 0
++        try:
++            with self._connect() as cursor:
++                cursor.execute(
++                    self._sql(
++                        "UPDATE user_notifications SET read_at = %s WHERE user_id = %s AND read_at IS NULL"
++                    ),
++                    (self._now(), user_id),
++                )
++                return max(cursor.rowcount, 0)
++        except Exception:
++            logger.exception("notifications mark_all_read failed")
++            return 0
++
++    # ------------------------------------------------------------------ 读取
++
++    def _notification(self, row: dict[str, Any]) -> Notification:
++        return Notification(
++            id=int(row.get("id") or 0),
++            user_id=_clean_text(row.get("user_id"), 64),
++            kind=_clean_text(row.get("kind"), 32),
++            source=_clean_text(row.get("source"), 32),
++            task_id=_clean_text(row.get("task_id"), MAX_TASK_ID_LENGTH),
++            course_id=_clean_text(row.get("course_id"), MAX_COURSE_ID_LENGTH),
++            course_name=_clean_text(row.get("course_name"), MAX_NAME_LENGTH),
++            title=_clean_text(row.get("title"), 128),
++            body=_clean_text(row.get("body"), 512),
++            completed_at=_iso(row.get("completed_at")),
++            read_at=_iso(row.get("read_at")),
++            created_at=_iso(row.get("created_at")),
++        )
++
++    def list(self, user_id: str, limit: int = DEFAULT_LIMIT, offset: int = 0) -> list[Notification]:
++        if not self.ensure_tables():
++            return []
++        safe_limit = max(1, min(int(limit or DEFAULT_LIMIT), MAX_LIMIT))
++        safe_offset = max(0, int(offset or 0))
++        try:
++            with self._connect() as cursor:
++                cursor.execute(
++                    self._sql(
++                        """
++                        SELECT id, user_id, kind, source, task_id, course_id, course_name,
++                               title, body, completed_at, read_at, created_at
++                        FROM user_notifications
++                        WHERE user_id = %s
++                        ORDER BY created_at DESC, id DESC
++                        LIMIT %s OFFSET %s
++                        """
++                    ),
++                    (user_id, safe_limit, safe_offset),
++                )
++                rows = cursor.fetchall() or []
++        except Exception:
++            logger.exception("notifications list failed")
++            return []
++        return [self._notification(self._row(row)) for row in rows]
++
++    def unread_count(self, user_id: str) -> int:
++        if not self.ensure_tables():
++            return 0
++        try:
++            with self._connect() as cursor:
++                cursor.execute(
++                    self._sql("SELECT COUNT(*) AS total FROM user_notifications WHERE user_id = %s AND read_at IS NULL"),
++                    (user_id,),
++                )
++                row = self._row(cursor.fetchone())
++        except Exception:
++            logger.exception("notifications unread_count failed")
++            return 0
++        try:
++            return int(row.get("total") or 0)
++        except (TypeError, ValueError):
++            return 0
++
++    # ------------------------------------------------------------------ 推送 token（预留）
++
++    def save_push_token(self, *, user_id: str, provider: str, token: str, device: str = "") -> bool:
++        if not self.ensure_tables():
++            return False
++        try:
++            with self._connect() as cursor:
++                cursor.execute(
++                    self._sql(
++                        """
++                        INSERT INTO user_push_tokens (user_id, provider, token, device, updated_at)
++                        VALUES (%s, %s, %s, %s, %s)
++                        ON CONFLICT (user_id, provider, token)
++                        DO UPDATE SET device = excluded.device, updated_at = excluded.updated_at
++                        """
++                    ),
++                    (user_id, provider, token, device, self._now()),
++                )
++            return True
++        except Exception:
++            logger.exception("notifications save push token failed: provider=%s", provider)
++            return False
++
++    def delete_push_token(self, *, user_id: str, provider: str, token: str) -> bool:
++        if not self.ensure_tables():
++            return False
++        try:
++            with self._connect() as cursor:
++                cursor.execute(
++                    self._sql("DELETE FROM user_push_tokens WHERE user_id = %s AND provider = %s AND token = %s"),
++                    (user_id, provider, token),
++                )
++                return cursor.rowcount > 0
++        except Exception:
++            logger.exception("notifications delete push token failed: provider=%s", provider)
++            return False
++
++    def push_tokens(self, user_id: str) -> list[dict[str, str]]:
++        if not self.ensure_tables():
++            return []
++        try:
++            with self._connect() as cursor:
++                cursor.execute(
++                    self._sql(
++                        "SELECT provider, token, device FROM user_push_tokens WHERE user_id = %s ORDER BY updated_at DESC"
++                    ),
++                    (user_id,),
++                )
++                rows = cursor.fetchall() or []
++        except Exception:
++            logger.exception("notifications push tokens failed")
++            return []
++        return [
++            {
++                "provider": _clean_text(self._row(row).get("provider"), MAX_PROVIDER_LENGTH),
++                "token": _clean_text(self._row(row).get("token"), MAX_TOKEN_LENGTH),
++                "device": _clean_text(self._row(row).get("device"), MAX_DEVICE_LENGTH),
++            }
++            for row in rows
++        ]
++
++
++notifications_store = NotificationStore()
++
++
++def _default_tasks() -> Any:
++    from app.services.course.task_store import task_store
++
++    return task_store
++
++
++def _kinds_for_source(source: str) -> list[str]:
++    return [kind for kind, value in COURSE_TASK_KINDS.items() if value == source]
++
++
++def detect_completed(user_id: str, *, tasks: Any = None, store: NotificationStore | None = None) -> list[Notification]:
++    """扫描用户的刷课任务，把新完成的任务写成通知。
++
++    只处理实际状态为 completed 的任务；同一任务第二次扫描不会重复生成。
++    """
++    tasks = tasks if tasks is not None else _default_tasks()
++    store = store or notifications_store
++    created: list[Notification] = []
++    for kind, source in COURSE_TASK_KINDS.items():
++        try:
++            rows = tasks.list_tasks(kind, user_id, 200)
++        except Exception:
++            logger.exception("notifications detect list failed: kind=%s", kind)
++            continue
++        for task in rows or []:
++            if not isinstance(task, dict) or not is_completed(task):
++                continue
++            task_id = _clean_text(task.get("task_id"), MAX_TASK_ID_LENGTH)
++            if not task_id:
++                continue
++            course_name = course_name_of(task)
++            record = store.insert_if_absent(
++                user_id=user_id,
++                source=source,
++                task_id=task_id,
++                course_id=course_id_of(task),
++                course_name=course_name,
++                completed_at=task.get("updated_at") or task.get("started_at"),
++            )
++            if record is not None:
++                created.append(record)
++    return created
++
++
++def report_completed(
++    user_id: str,
++    source: str,
++    task_id: str,
++    course_name: str = "",
++    course_id: str = "",
++    *,
++    tasks: Any = None,
++    store: NotificationStore | None = None,
++) -> dict[str, Any]:
++    """客户端上报任务完成。
++
++    是否生成通知以主站任务记录的实际状态为准：任务不存在或状态不是 completed 时
++    一律拒绝，不会因为客户端上报而生成错误通知。
++    """
++    normalized_source = _clean_text(source, 32).upper()
++    normalized_task_id = _clean_text(task_id, MAX_TASK_ID_LENGTH)
++    if normalized_source not in SOURCES or not normalized_task_id:
++        return {"accepted": False, "created": False, "reason": "invalid_request"}
++
++    tasks = tasks if tasks is not None else _default_tasks()
++    store = store or notifications_store
++
++    task: dict[str, Any] | None = None
++    for kind in _kinds_for_source(normalized_source):
++        try:
++            candidate = tasks.get_task(kind, normalized_task_id, user_id)
++        except Exception:
++            logger.exception("notifications report get failed: kind=%s", kind)
++            continue
++        if isinstance(candidate, dict) and candidate:
++            task = candidate
++            break
++    if task is None:
++        return {"accepted": False, "created": False, "reason": "task_not_found"}
++    if not is_completed(task):
++        return {"accepted": False, "created": False, "reason": "task_not_completed"}
++
++    name = _clean_text(course_name, MAX_NAME_LENGTH) or course_name_of(task)
++    if not name:
++        return {"accepted": False, "created": False, "reason": "course_name_required"}
++
++    record = store.insert_if_absent(
++        user_id=user_id,
++        source=normalized_source,
++        task_id=normalized_task_id,
++        course_id=_clean_text(course_id, MAX_COURSE_ID_LENGTH) or course_id_of(task),
++        course_name=name,
++        completed_at=task.get("updated_at") or task.get("started_at"),
++    )
++    if record is None:
++        filled = store.fill_course_name(
++            user_id=user_id,
++            source=normalized_source,
++            task_id=normalized_task_id,
++            course_name=name,
++        )
++        return {"accepted": True, "created": False, "course_name_filled": filled}
++    return {"accepted": True, "created": True, "notification": record.as_dict()}
++
++
++def list_for_user(user_id: str, limit: int = DEFAULT_LIMIT, offset: int = 0) -> dict[str, Any]:
++    items = notifications_store.list(user_id, limit, offset)
++    return {
++        "items": [item.as_dict() for item in items],
++        "unread_count": notifications_store.unread_count(user_id),
++    }
++
++
++def unread_count(user_id: str) -> int:
++    return notifications_store.unread_count(user_id)
++
++
++def mark_read(user_id: str, notification_id: int) -> bool:
++    return notifications_store.mark_read(user_id, notification_id)
++
++
++def mark_all_read(user_id: str) -> int:
++    return notifications_store.mark_all_read(user_id)
++
++
++def save_push_token(user_id: str, provider: str, token: str, device: str = "") -> bool:
++    return notifications_store.save_push_token(
++        user_id=user_id,
++        provider=_clean_text(provider, MAX_PROVIDER_LENGTH),
++        token=_clean_text(token, MAX_TOKEN_LENGTH),
++        device=_clean_text(device, MAX_DEVICE_LENGTH),
++    )
++
++
++def delete_push_token(user_id: str, provider: str, token: str) -> bool:
++    return notifications_store.delete_push_token(
++        user_id=user_id,
++        provider=_clean_text(provider, MAX_PROVIDER_LENGTH),
++        token=_clean_text(token, MAX_TOKEN_LENGTH),
++    )
++
++
++def push_tokens(user_id: str) -> list[dict[str, str]]:
++    return notifications_store.push_tokens(user_id)
+diff --git a/app/services/push.py b/app/services/push.py
+new file mode 100644
+--- /dev/null
++++ b/app/services/push.py
+@@ -0,0 +1,92 @@
++"""第三方推送（预留接口）。
++
++当前链路：主站入库 → 客户端后台轮询 → 系统通知，App 关闭也能收到。
++
++接入厂商推送时只需要三步：
++
++1. 客户端拿到推送 token 后调用 ``POST /api/v1/notifications/push-token`` 注册；
++2. 在 ``app/config.py`` 里配置 ``PUSH_PROVIDER`` 以及对应凭据；
++3. 用 ``register()`` 登记该 provider 的发送实现，``dispatch()`` 会在通知入库后调用。
++
++未配置 ``PUSH_PROVIDER`` 或对应实现尚未登记时，``dispatch()`` 只记录日志并返回 0，
++不影响通知入库与客户端轮询。
++"""
++
++from __future__ import annotations
++
++import logging
++from typing import Any, Callable, Protocol
++
++from app.config import settings
++
++logger = logging.getLogger(__name__)
++
++# 预留的 provider 名称，配置 PUSH_PROVIDER 时使用。
++SUPPORTED_PROVIDERS = ("fcm", "huawei", "xiaomi", "oppo", "vivo")
++
++
++class PushProvider(Protocol):
++    """推送实现需要满足的最小接口。"""
++
++    name: str
++
++    def send(self, tokens: list[str], title: str, body: str, data: dict[str, str]) -> int:
++        """向这些 token 推送一条消息，返回成功条数。"""
++        ...
++
++
++ProviderFactory = Callable[[], PushProvider]
++
++_providers: dict[str, ProviderFactory] = {}
++
++
++def register(name: str, factory: ProviderFactory) -> None:
++    """登记一个 provider 的发送实现。"""
++    _providers[name] = factory
++
++
++def registered_providers() -> tuple[str, ...]:
++    return tuple(sorted(_providers))
++
++
++def _clear_for_tests() -> None:
++    _providers.clear()
++
++
++def resolve() -> PushProvider | None:
++    name = str(getattr(settings, "PUSH_PROVIDER", "") or "").strip().lower()
++    if not name or name == "none":
++        return None
++    factory = _providers.get(name)
++    if factory is None:
++        logger.warning("push provider %s 已配置但未登记发送实现，本次跳过推送", name)
++        return None
++    try:
++        return factory()
++    except Exception:
++        logger.exception("push provider %s 初始化失败，本次跳过推送", name)
++        return None
++
++
++def dispatch(notification: dict[str, Any], tokens: list[dict[str, str]]) -> int:
++    """把一条新通知推给已注册的设备。
++
++    返回成功推送的条数；未配置、token 缺失或发送失败时返回 0，绝不抛出异常，
++    避免推送问题影响通知入库与接口响应。
++    """
++    provider = resolve()
++    if provider is None:
++        return 0
++    matching = [item["token"] for item in tokens if item.get("provider") == provider.name and item.get("token")]
++    if not matching:
++        return 0
++    data = {
++        "notification_id": str(notification.get("id") or ""),
++        "source": str(notification.get("source") or ""),
++        "task_id": str(notification.get("task_id") or ""),
++    }
++    try:
++        return int(provider.send(matching, str(notification.get("title") or ""), str(notification.get("body") or ""), data))
++    except Exception:
++        logger.exception("push dispatch failed: provider=%s", provider.name)
++        return 0
+diff --git a/app/api/v1/notifications.py b/app/api/v1/notifications.py
+new file mode 100644
+--- /dev/null
++++ b/app/api/v1/notifications.py
+@@ -0,0 +1,132 @@
++"""刷课完成通知接口。
++
++- ``GET  /api/v1/notifications``            列表 + 未读数（读取前先按任务实际状态补检测）
++- ``POST /api/v1/notifications/report``     客户端上报完成（服务端以任务实际状态为准）
++- ``POST /api/v1/notifications/{id}/read``  单条已读
++- ``POST /api/v1/notifications/read-all``   一键全部已读
++- ``POST /api/v1/notifications/push-token`` 注册推送 token（预留）
++- ``DELETE /api/v1/notifications/push-token`` 注销推送 token（预留）
++"""
++
++from __future__ import annotations
++
++import asyncio
++import logging
++from typing import Annotated, Any
++
++from fastapi import APIRouter, Depends, HTTPException
++from pydantic import BaseModel, StringConstraints
++
++from app.dependencies import get_current_user_id
++from app.services import notifications as service
++from app.services import push
++
++router = APIRouter()
++logger = logging.getLogger(__name__)
++
++_Source = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=32)]
++_TaskId = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=64)]
++_CourseName = Annotated[str, StringConstraints(strip_whitespace=True, max_length=200)]
++_CourseId = Annotated[str, StringConstraints(strip_whitespace=True, max_length=128)]
++_Provider = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=32)]
++_Token = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=512)]
++_Device = Annotated[str, StringConstraints(strip_whitespace=True, max_length=128)]
++
++
++class ReportRequest(BaseModel):
++    source: _Source
++    task_id: _TaskId
++    course_name: _CourseName = ""
++    course_id: _CourseId = ""
++
++
++class PushTokenRequest(BaseModel):
++    provider: _Provider
++    token: _Token
++    device: _Device = ""
++
++
++async def _run(operation: Any, *args: Any) -> Any:
++    return await asyncio.to_thread(operation, *args)
++
++
++@router.get("")
++async def list_notifications(
++    limit: int = service.DEFAULT_LIMIT,
++    offset: int = 0,
++    user_id: str = Depends(get_current_user_id),
++) -> dict[str, Any]:
++    if limit < 1 or limit > service.MAX_LIMIT or offset < 0:
++        raise HTTPException(status_code=422, detail="分页参数超出范围")
++    # 先按任务实际状态补一次检测：设备离线期间完成的任务在这里补齐，且不会重复生成。
++    created = await _run(service.detect_completed, user_id)
++    page = await _run(service.list_for_user, user_id, limit, offset)
++    if created:
++        tokens = await _run(service.push_tokens, user_id)
++        for record in created:
++            push.dispatch(record.as_dict(), tokens)
++    return {
++        "status": "success",
++        "message": "ok",
++        "data": {
++            "items": page["items"],
++            "unread_count": page["unread_count"],
++            "created": len(created),
++        },
++    }
++
++
++@router.post("/report")
++async def report_completion(
++    request: ReportRequest,
++    user_id: str = Depends(get_current_user_id),
++) -> dict[str, Any]:
++    result = await _run(
++        service.report_completed,
++        user_id,
++        request.source,
++        request.task_id,
++        request.course_name,
++        request.course_id,
++    )
++    if result.get("created"):
++        tokens = await _run(service.push_tokens, user_id)
++        push.dispatch(result["notification"], tokens)
++    return {"status": "success", "message": "ok", "data": result}
++
++
++@router.post("/read-all")
++async def read_all(user_id: str = Depends(get_current_user_id)) -> dict[str, Any]:
++    updated = await _run(service.mark_all_read, user_id)
++    return {"status": "success", "message": "ok", "data": {"updated": updated}}
++
++
++@router.post("/{notification_id}/read")
++async def read_one(
++    notification_id: int,
++    user_id: str = Depends(get_current_user_id),
++) -> dict[str, Any]:
++    if notification_id <= 0:
++        raise HTTPException(status_code=422, detail="通知编号无效")
++    updated = await _run(service.mark_read, user_id, notification_id)
++    return {"status": "success", "message": "ok", "data": {"updated": updated}}
++
++
++@router.post("/push-token")
++async def register_push_token(
++    request: PushTokenRequest,
++    user_id: str = Depends(get_current_user_id),
++) -> dict[str, Any]:
++    saved = await _run(service.save_push_token, user_id, request.provider, request.token, request.device)
++    if not saved:
++        raise HTTPException(status_code=500, detail="无法保存推送 token")
++    return {"status": "success", "message": "ok", "data": {"saved": True}}
++
++
++@router.delete("/push-token")
++async def remove_push_token(
++    request: PushTokenRequest,
++    user_id: str = Depends(get_current_user_id),
++) -> dict[str, Any]:
++    removed = await _run(service.delete_push_token, user_id, request.provider, request.token)
++    return {"status": "success", "message": "ok", "data": {"removed": removed}}
+diff --git a/tests/unit/test_notifications.py b/tests/unit/test_notifications.py
+new file mode 100644
+--- /dev/null
++++ b/tests/unit/test_notifications.py
+@@ -0,0 +1,246 @@
++"""刷课完成通知的单元测试（sqlite 隔离后端，不触碰主站数据库）。"""
++
++from __future__ import annotations
++
++import pytest
++
++from app.config import settings
++from app.services import notifications as service
++from app.services import push
++
++
++class FakeTasks:
++    """最小任务源：按 (kind, task_id) 提供任务记录。"""
++
++    def __init__(self, rows: dict[str, list[dict]] | None = None) -> None:
++        self.rows = rows or {}
++
++    def list_tasks(self, task_kind: str, user_id: str | None = None, limit: int = 50):
++        return [
++            row
++            for row in self.rows.get(task_kind, [])
++            if user_id is None or str(row.get("user_id")) == str(user_id)
++        ][:limit]
++
++    def get_task(self, task_kind: str, task_id: str, user_id: str | None = None):
++        for row in self.rows.get(task_kind, []):
++            if str(row.get("task_id")) == str(task_id) and (
++                user_id is None or str(row.get("user_id")) == str(user_id)
++            ):
++                return row
++        return None
++
++
++def task(
++    task_id: str,
++    status: str = "completed",
++    user_id: str = "1",
++    course: str | None = "高等数学",
++    **extra,
++) -> dict:
++    payload = {
++        "task_id": task_id,
++        "user_id": user_id,
++        "status": status,
++        "updated_at": "2026-12-25T10:00:00+00:00",
++        "platform": "chaoxing",
++    }
++    if course is not None:
++        payload["progress"] = {"current_course": course}
++    payload.update(extra)
++    return payload
++
++
++@pytest.fixture
++def store(tmp_path, monkeypatch):
++    monkeypatch.setattr(settings, "STORAGE_BACKEND", "sqlite")
++    monkeypatch.setattr(settings, "SQLITE_PATH", str(tmp_path / "notifications.db"))
++    instance = service.NotificationStore()
++    assert instance.ensure_tables() is True
++    return instance
++
++
++def test_only_completed_tasks_notify(store):
++    tasks = FakeTasks(
++        {
++            "chaoxing_learning": [
++                task("done"),
++                task("paused", status="paused"),
++                task("cancelled", status="cancelled"),
++                task("failed", status="failed"),
++                task("running", status="running"),
++                task("orphaned", status="orphaned"),
++            ]
++        }
++    )
++
++    created = service.detect_completed("1", tasks=tasks, store=store)
++
++    assert [item.task_id for item in created] == ["done"]
++    assert created[0].title == "刷课任务已完成"
++    assert created[0].body == "您的《高等数学》已全部学习完成，点击查看学习详情。"
++    assert created[0].course_name == "高等数学"
++    assert created[0].completed_at.startswith("2026-12-25T10:00:00")
++
++
++def test_same_task_notifies_once(store):
++    tasks = FakeTasks({"chaoxing_learning": [task("done")]})
++
++    first = service.detect_completed("1", tasks=tasks, store=store)
++    second = service.detect_completed("1", tasks=tasks, store=store)
++
++    assert len(first) == 1
++    assert second == []
++    assert len(store.list("1")) == 1
++
++
++def test_attendance_and_sign_tasks_are_ignored(store):
++    tasks = FakeTasks(
++        {
++            "chaoxing_signin": [task("sign", status="completed")],
++            "sign_share": [task("share", status="done")],
++            "icve_learning": [task("icve", course="形势与政策")],
++        }
++    )
++
++    created = service.detect_completed("1", tasks=tasks, store=store)
++
++    assert [item.task_id for item in created] == ["icve"]
++    assert created[0].source == "ICVE"
++
++
++def test_task_without_course_name_notifies_once_and_can_be_enriched(store):
++    tasks = FakeTasks({"course": [task("zhs", course=None, course_id="abc", platform="zhihuishu")]})
++
++    created = service.detect_completed("1", tasks=tasks, store=store)
++    assert len(created) == 1 and created[0].unread
++    assert created[0].body == "您的课程已全部学习完成，点击查看学习详情。"
++    assert service.detect_completed("1", tasks=tasks, store=store) == []
++
++    result = service.report_completed("1", "ZHIHUISHU", "zhs", "军事理论", "abc", tasks=tasks, store=store)
++
++    assert result == {"accepted": True, "created": False, "course_name_filled": True}
++    saved, = store.list("1")
++    assert saved.id == created[0].id and saved.body == "您的《军事理论》已全部学习完成，点击查看学习详情。"
++
++
++def test_report_requires_actual_completed_status(store):
++    tasks = FakeTasks({"chaoxing_learning": [task("running", status="running"), task("failed", status="failed")]})
++
++    assert service.report_completed("1", "CHAOXING", "running", "高等数学", tasks=tasks, store=store) == {
++        "accepted": False,
++        "created": False,
++        "reason": "task_not_completed",
++    }
++    assert service.report_completed("1", "CHAOXING", "failed", "高等数学", tasks=tasks, store=store)["reason"] == (
++        "task_not_completed"
++    )
++    assert service.report_completed("1", "CHAOXING", "missing", "高等数学", tasks=tasks, store=store)["reason"] == (
++        "task_not_found"
++    )
++    assert service.report_completed("1", "UNKNOWN", "running", "高等数学", tasks=tasks, store=store)["reason"] == (
++        "invalid_request"
++    )
++    assert store.list("1") == []
++
++
++def test_report_of_another_user_task_is_rejected(store):
++    tasks = FakeTasks({"chaoxing_learning": [task("done", user_id="2")]})
++
++    result = service.report_completed("1", "CHAOXING", "done", "高等数学", tasks=tasks, store=store)
++
++    assert result["reason"] == "task_not_found"
++    assert store.list("1") == []
++
++
++def test_repeat_report_does_not_duplicate(store):
++    tasks = FakeTasks({"chaoxing_learning": [task("done")]})
++
++    first = service.report_completed("1", "CHAOXING", "done", "高等数学", tasks=tasks, store=store)
++    second = service.report_completed("1", "CHAOXING", "done", "高等数学", tasks=tasks, store=store)
++
++    assert first["created"] is True
++    assert second["created"] is False
++    assert len(store.list("1")) == 1
++
++
++def test_unread_read_and_read_all(store):
++    tasks = FakeTasks({"chaoxing_learning": [task("a"), task("b"), task("c")]})
++    service.detect_completed("1", tasks=tasks, store=store)
++
++    assert service.unread_count("1") == 3
++    listed = store.list("1")
++    first_id = listed[0].id
++
++    assert service.mark_read("1", first_id) is True
++    assert service.mark_read("1", first_id) is False
++    assert service.unread_count("1") == 2
++
++    assert service.mark_all_read("1") == 2
++    assert service.unread_count("1") == 0
++    assert all(item.read_at for item in store.list("1"))
++
++
++def test_notifications_are_isolated_per_user(store):
++    tasks = FakeTasks(
++        {
++            "chaoxing_learning": [
++                task("mine", user_id="1", course="我的课程"),
++                task("theirs", user_id="2", course="别人的课程"),
++            ]
++        }
++    )
++    service.detect_completed("1", tasks=tasks, store=store)
++    service.detect_completed("2", tasks=tasks, store=store)
++
++    mine = store.list("1")
++    theirs = store.list("2")
++
++    assert [item.course_name for item in mine] == ["我的课程"]
++    assert [item.course_name for item in theirs] == ["别人的课程"]
++    assert service.unread_count("1") == 1
++    # 别人的通知不能被标记已读。
++    assert service.mark_read("1", theirs[0].id) is False
++    assert service.unread_count("2") == 1
++
++
++def test_push_tokens_and_dispatch_without_provider(store, monkeypatch):
++    monkeypatch.setattr(settings, "PUSH_PROVIDER", "none")
++    assert service.save_push_token("1", "fcm", "token-1", "pixel") is True
++    assert service.save_push_token("1", "fcm", "token-1", "pixel-8") is True
++    assert service.push_tokens("1") == [{"provider": "fcm", "token": "token-1", "device": "pixel-8"}]
++    assert service.push_tokens("2") == []
++
++    notification = {"id": 1, "title": "刷课任务已完成", "body": "正文", "source": "CHAOXING", "task_id": "a"}
++    assert push.dispatch(notification, service.push_tokens("1")) == 0
++
++    assert service.delete_push_token("1", "fcm", "token-1") is True
++    assert service.push_tokens("1") == []
++
++
++def test_dispatch_uses_registered_provider(store, monkeypatch):
++    sent: list[dict] = []
++
++    class RecordingProvider:
++        name = "fcm"
++
++        def send(self, tokens, title, body, data):
++            sent.append({"tokens": tokens, "title": title, "body": body, "data": data})
++            return len(tokens)
++
++    push.register("fcm", RecordingProvider)
++    try:
++        monkeypatch.setattr(settings, "PUSH_PROVIDER", "fcm")
++        service.save_push_token("1", "fcm", "token-1", "pixel")
++        service.save_push_token("1", "huawei", "token-2", "mate")
++
++        delivered = push.dispatch(
++            {"id": 7, "title": "刷课任务已完成", "body": "正文", "source": "ICVE", "task_id": "a"},
++            service.push_tokens("1"),
++        )
++    finally:
++        push._clear_for_tests()
++
++    assert delivered == 1
++    assert sent[0]["tokens"] == ["token-1"]
++    assert sent[0]["data"] == {"notification_id": "7", "source": "ICVE", "task_id": "a"}
+diff --git a/app/config.py b/app/config.py
+--- a/app/config.py
++++ b/app/config.py
+@@ -112,6 +112,25 @@
+     # Path to the pre-built frontend dist bundle served by the desktop app.
+     FRONTEND_DIST: str = ""
+ 
++    # 第三方推送（预留）。为 none 或未登记发送实现时不推送，客户端后台轮询仍然可用。
++    # 接入时还需要在 app/services/push.py 里用 register() 登记对应 provider。
++    PUSH_PROVIDER: str = "none"
++    # FCM（Google）
++    PUSH_FCM_PROJECT_ID: str = ""
++    PUSH_FCM_CREDENTIALS_JSON: str = ""
++    # 华为
++    PUSH_HUAWEI_APP_ID: str = ""
++    PUSH_HUAWEI_APP_SECRET: str = ""
++    # 小米
++    PUSH_XIAOMI_APP_ID: str = ""
++    PUSH_XIAOMI_APP_SECRET: str = ""
++    # OPPO
++    PUSH_OPPO_APP_KEY: str = ""
++    PUSH_OPPO_APP_SECRET: str = ""
++    # vivo
++    PUSH_VIVO_APP_ID: str = ""
++    PUSH_VIVO_APP_KEY: str = ""
++
+     # Database
+     MAIN_DB_HOST: str = "localhost"
+     MAIN_DB_NAME: str = "main_db"
+diff --git a/app/main.py b/app/main.py
+--- a/app/main.py
++++ b/app/main.py
+@@ -12,6 +12,7 @@
+ from fastapi.staticfiles import StaticFiles
+ 
+ from app.api.v1 import auth, chaoxing
++from app.api.v1 import notifications as notifications_api
+ from app.api.v1.course import cancel_all_qr_sessions, cleanup_expired_entries
+ from app.api.v1.metrics import record_request
+ from app.api.v1.metrics import router as metrics_router
+@@ -398,6 +399,7 @@
+ from app.api.v1 import course
+ 
+ app.include_router(course.router, prefix="/api/v1/course", tags=["course"])
++app.include_router(notifications_api.router, prefix="/api/v1/notifications", tags=["notifications"])
+ app.include_router(chaoxing.router, prefix="/api/v1/chaoxing", tags=["chaoxing"])
+ app.include_router(metrics_router, tags=["metrics"])
+ 

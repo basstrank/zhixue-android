@@ -44,6 +44,8 @@ data class DashboardTask(
     val statusMessage: String? = null,
     val currentItem: String? = null,
     val videoProgress: DashboardVideoProgress? = null,
+    /** 平台课程 id，用于把已完成的任务对应回本地课程名。 */
+    val courseId: String? = null,
 ) {
     val updatedTime: Instant?
         get() = updatedAt?.let(::serverInstant)
@@ -125,6 +127,7 @@ internal fun readDashboardTasks(payload: Any, source: DashboardTaskSource): List
             currentItem = (item.text("current_video", "currentTask")
                 ?: progress?.text("current_video", "currentTask", "current_chapter", "current_course"))?.let(::taskDisplayText),
             videoProgress = if (source == DashboardTaskSource.CHAOXING) progress?.readVideoProgress() else null,
+            courseId = item.text("course_id", "courseId") ?: progress?.text("course_id", "courseId"),
         )
     }
     val seen = mutableSetOf<String>()

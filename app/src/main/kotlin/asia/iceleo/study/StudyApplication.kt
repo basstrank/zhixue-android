@@ -7,12 +7,17 @@ import androidx.room.Room
 import asia.iceleo.study.data.CourseTaskRepository
 import asia.iceleo.study.data.EncryptedOfflineCourseCache
 import asia.iceleo.study.data.EncryptedStudySessionStore
+import asia.iceleo.study.data.NotificationStore
 import asia.iceleo.study.data.OfflineCourseCache
 import asia.iceleo.study.data.StudyApi
 import asia.iceleo.study.data.StudySessionStore
+import asia.iceleo.study.database.RoomNotificationStore
 import asia.iceleo.study.database.RoomReceiptStore
 import asia.iceleo.study.database.StudyDatabase
 import asia.iceleo.study.database.StudyDatabaseMigrations
+import asia.iceleo.study.notify.NotificationCenter
+import asia.iceleo.study.notify.NotificationSyncScheduler
+import asia.iceleo.study.notify.SystemNotifier
 import dagger.Module
 import dagger.Provides
 import dagger.hilt.InstallIn
@@ -22,7 +27,13 @@ import dagger.hilt.components.SingletonComponent
 import javax.inject.Singleton
 
 @HiltAndroidApp
-class StudyApplication : Application()
+class StudyApplication : Application() {
+    override fun onCreate() {
+        super.onCreate()
+        // App 在后台或已关闭时靠这个周期任务把新完成的刷课任务用系统通知提醒出来。
+        NotificationSyncScheduler.schedule(this)
+    }
+}
 
 @Module
 @InstallIn(SingletonComponent::class)
@@ -53,4 +64,21 @@ internal object StudyModule {
     @Singleton
     fun tasks(api: StudyApi, database: StudyDatabase) =
         CourseTaskRepository(api, RoomReceiptStore(database.receipts()))
+
+    @Provides
+    @Singleton
+    fun notificationStore(database: StudyDatabase): NotificationStore =
+        RoomNotificationStore(database.notifications())
+
+    @Provides
+    @Singleton
+    fun systemNotifier(@ApplicationContext context: Context) = SystemNotifier(context)
+
+    @Provides
+    @Singleton
+    fun notificationCenter(
+        api: StudyApi,
+        store: NotificationStore,
+        notifier: SystemNotifier,
+    ) = NotificationCenter(api, store, notifier)
 }

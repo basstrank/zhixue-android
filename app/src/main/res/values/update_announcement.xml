@@ -1,12 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <integer name="update_announcement_version">17</integer>
+    <integer name="update_announcement_version">19</integer>
     <string name="update_announcement_title">更新公告</string>
     <string name="update_announcement_version_label">知学 %1$s</string>
     <string name="update_announcement_confirm">知道了</string>
     <string-array name="update_announcement_notes">
-        <item>课程详情新增「学习范围」，可选择开始和结束章节。</item>
-        <item>修复学习通登录后无法读取章节，以及整门课程启动失败的问题。</item>
-        <item>学习范围正在分批开放，暂不可用时会在提交任务时提示。</item>
+        <item>刷课任务完成后，点击提醒即可查看学习详情。</item>
+        <item>点右上角的铃铛进入消息中心，可查看历史消息和一键全部已读。</item>
+        <item>在消息中心开启系统通知后，应用会定期在后台检查任务进度。省电设置可能延迟提醒。</item>
     </string-array>
 </resources>

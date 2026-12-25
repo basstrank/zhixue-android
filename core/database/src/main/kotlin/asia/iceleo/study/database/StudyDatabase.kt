@@ -5,6 +5,7 @@ import androidx.room.ColumnInfo
 import androidx.room.Dao
 import androidx.room.Database
 import androidx.room.Entity
+import androidx.room.Index
 import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
@@ -14,9 +15,12 @@ import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
 import asia.iceleo.study.data.ApiProblem
 import asia.iceleo.study.data.CourseReceipt
+import asia.iceleo.study.data.DashboardTaskSource
 import asia.iceleo.study.data.LearningPage
+import asia.iceleo.study.data.NotificationStore
 import asia.iceleo.study.data.ReceiptStore
 import asia.iceleo.study.data.StudyApiException
+import asia.iceleo.study.data.StudyNotification
 
 /**
  * One locally remembered course task.
@@ -76,9 +80,84 @@ abstract class ReceiptDao {
     abstract suspend fun clear(owner: String)
 }
 
-@Database(entities = [ReceiptRow::class], version = 2)
+/**
+ * One locally cached course-completion notification.
+ *
+ * The primary key is the account plus the task identity, so the same task can only ever produce one
+ * notification on this device. [shown] records that the user has already been reminded, which keeps
+ * repeated polls from notifying again.
+ */
+@Entity(
+    tableName = "notifications",
+    primaryKeys = ["owner", "source", "taskId"],
+    indices = [Index(value = ["owner", "createdAt"], name = "index_notifications_owner")],
+)
+data class NotificationRow(
+    val owner: String,
+    val source: String,
+    val taskId: String,
+    val id: Long,
+    val courseId: String,
+    val courseName: String,
+    val title: String,
+    val body: String,
+    val completedAt: String,
+    val readAt: String,
+    val createdAt: String,
+    @ColumnInfo(defaultValue = "0") val shown: Boolean = false,
+)
+
+@Dao
+abstract class NotificationDao {
+    @Query("SELECT * FROM notifications WHERE owner = :owner ORDER BY createdAt DESC, id DESC")
+    abstract suspend fun list(owner: String): List<NotificationRow>
+
+    @Query("SELECT COUNT(*) FROM notifications WHERE owner = :owner AND readAt = ''")
+    abstract suspend fun unreadCount(owner: String): Int
+
+    @Query("SELECT * FROM notifications WHERE owner = :owner AND shown = 0 ORDER BY createdAt DESC, id DESC")
+    abstract suspend fun unshown(owner: String): List<NotificationRow>
+
+    @Query("SELECT id FROM notifications WHERE shown = 1 AND id IN (:ids)")
+    protected abstract suspend fun shownIds(ids: List<Long>): List<Long>
+
+    @Query("DELETE FROM notifications WHERE owner <> :owner AND id IN (:ids)")
+    protected abstract suspend fun removeOldCopies(owner: String, ids: List<Long>)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    protected abstract suspend fun insert(rows: List<NotificationRow>)
+
+    @Query("UPDATE notifications SET shown = 1 WHERE owner = :owner AND source = :source AND taskId = :taskId")
+    abstract suspend fun markShown(owner: String, source: String, taskId: String)
+
+    @Query("UPDATE notifications SET readAt = :readAt WHERE owner = :owner AND id = :id")
+    abstract suspend fun markRead(owner: String, id: Long, readAt: String)
+
+    @Query("UPDATE notifications SET readAt = :readAt WHERE owner = :owner AND readAt = ''")
+    abstract suspend fun markAllRead(owner: String, readAt: String)
+
+    @Query("DELETE FROM notifications WHERE owner = :owner")
+    abstract suspend fun clear(owner: String)
+
+    /**
+     * Only an authenticated page can transfer the shown flag across sessions. The server id is
+     * the global primary key. Never import content from an old login or use a mutable email as owner.
+     */
+    @Transaction
+    open suspend fun merge(owner: String, rows: List<NotificationRow>) {
+        rows.chunked(500).forEach { batch ->
+            val ids = batch.map(NotificationRow::id)
+            val shown = shownIds(ids).toSet()
+            removeOldCopies(owner, ids)
+            insert(batch.map { it.copy(owner = owner, shown = it.id in shown) })
+        }
+    }
+}
+
+@Database(entities = [ReceiptRow::class, NotificationRow::class], version = 3)
 abstract class StudyDatabase : RoomDatabase() {
     abstract fun receipts(): ReceiptDao
+    abstract fun notifications(): NotificationDao
 }
 
 /**
@@ -94,7 +173,24 @@ val MIGRATION_1_2 = object : Migration(1, 2) {
     }
 }
 
-val StudyDatabaseMigrations = arrayOf(MIGRATION_1_2)
+/** Adds the local notification cache; existing receipts are untouched. */
+val MIGRATION_2_3 = object : Migration(2, 3) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL(
+            "CREATE TABLE IF NOT EXISTS notifications (" +
+                "owner TEXT NOT NULL, source TEXT NOT NULL, taskId TEXT NOT NULL, " +
+                "id INTEGER NOT NULL, courseId TEXT NOT NULL, courseName TEXT NOT NULL, " +
+                "title TEXT NOT NULL, body TEXT NOT NULL, completedAt TEXT NOT NULL, " +
+                "readAt TEXT NOT NULL, createdAt TEXT NOT NULL, shown INTEGER NOT NULL DEFAULT 0, " +
+                "PRIMARY KEY(owner, source, taskId))",
+        )
+        db.execSQL(
+            "CREATE INDEX IF NOT EXISTS index_notifications_owner ON notifications (owner, createdAt)",
+        )
+    }
+}
+
+val StudyDatabaseMigrations = arrayOf(MIGRATION_1_2, MIGRATION_2_3)
 
 class RoomReceiptStore(private val dao: ReceiptDao) : ReceiptStore {
     override suspend fun list(owner: String): List<CourseReceipt> = access {
@@ -124,3 +220,73 @@ class RoomReceiptStore(private val dao: ReceiptDao) : ReceiptStore {
         throw StudyApiException(ApiProblem.RECEIPT_STORAGE)
     }
 }
+
+/**
+ * Room-backed notification cache.
+ *
+ * Rows are scoped by [owner] so two accounts on the same device never see each other's messages.
+ * Storage failures are reported as [ApiProblem.RECEIPT_STORAGE] so the caller can keep showing the
+ * server list instead of failing the whole refresh.
+ */
+class RoomNotificationStore(private val dao: NotificationDao) : NotificationStore {
+    override suspend fun list(owner: String): List<StudyNotification> = access {
+        dao.list(owner).map(NotificationRow::toNotification)
+    }
+
+    override suspend fun unreadCount(owner: String): Int = access { dao.unreadCount(owner) }
+
+    override suspend fun merge(owner: String, items: List<StudyNotification>) = access {
+        dao.merge(owner, items.map { it.toRow(owner) })
+    }
+
+    override suspend fun unshown(owner: String): List<StudyNotification> = access {
+        dao.unshown(owner).map(NotificationRow::toNotification)
+    }
+
+    override suspend fun markShown(owner: String, source: String, taskId: String) = access {
+        dao.markShown(owner, source, taskId)
+    }
+
+    override suspend fun markRead(owner: String, id: Long, readAt: String) = access {
+        dao.markRead(owner, id, readAt)
+    }
+
+    override suspend fun markAllRead(owner: String, readAt: String) = access {
+        dao.markAllRead(owner, readAt)
+    }
+
+    override suspend fun clear(owner: String) = access { dao.clear(owner) }
+
+    private suspend fun <T> access(operation: suspend () -> T): T = try {
+        operation()
+    } catch (_: SQLiteException) {
+        throw StudyApiException(ApiProblem.RECEIPT_STORAGE)
+    }
+}
+
+private fun StudyNotification.toRow(owner: String) = NotificationRow(
+    owner = owner,
+    source = source?.name.orEmpty(),
+    taskId = taskId,
+    id = id,
+    courseId = courseId,
+    courseName = courseName,
+    title = title,
+    body = body,
+    completedAt = completedAt,
+    readAt = readAt,
+    createdAt = createdAt,
+)
+
+private fun NotificationRow.toNotification() = StudyNotification(
+    id = id,
+    source = DashboardTaskSource.entries.firstOrNull { it.name == source },
+    taskId = taskId,
+    courseId = courseId,
+    courseName = courseName,
+    title = title,
+    body = body,
+    completedAt = completedAt,
+    readAt = readAt,
+    createdAt = createdAt,
+)

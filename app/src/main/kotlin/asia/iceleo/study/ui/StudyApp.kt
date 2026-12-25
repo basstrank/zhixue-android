@@ -1,12 +1,17 @@
 package asia.iceleo.study.ui
 
+import android.Manifest
 import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
+import android.provider.Settings
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -20,6 +25,9 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.List
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Person
+import androidx.compose.material.icons.outlined.Notifications
+import androidx.compose.material3.Badge
+import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -53,7 +61,9 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavGraph.Companion.findStartDestination
 import androidx.navigation.compose.NavHost
@@ -65,14 +75,18 @@ import asia.iceleo.study.data.CourseContent
 import asia.iceleo.study.data.DashboardTaskSource
 import asia.iceleo.study.data.LearningPage
 import asia.iceleo.study.data.LearningPlatform
+import asia.iceleo.study.data.StudyNotification
 import asia.iceleo.study.data.StudyPage
 import asia.iceleo.study.data.readerKey
+import asia.iceleo.study.notify.NotificationTarget
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 private const val ANNOUNCEMENTS = "announcements"
 private const val ANNOUNCEMENT_DETAIL = "announcements/article?title={title}&publishedAt={publishedAt}"
 private const val DASHBOARD_TASK_DETAIL = "dashboard/task?source={source}&id={id}"
 private const val COURSE_TASK_HISTORY = "courses/task-history/{source}"
+private const val MESSAGES = "messages"
 private const val WALLET = "wallet"
 private const val RECHARGE = "recharge"
 private const val PLATFORM_LOGIN_ROUTE = "platform-login/{platform}"
@@ -96,6 +110,8 @@ internal fun StudyApp(
     checkForUpdate: (() -> Unit)? = null,
     onSignedIn: () -> Unit = {},
     dashboardOverlay: @Composable () -> Unit = {},
+    notificationTarget: NotificationTarget? = null,
+    onNotificationHandled: () -> Unit = {},
 ) {
     val state by model.state.collectAsStateWithLifecycle()
     val snackbar = remember { SnackbarHostState() }
@@ -173,7 +189,10 @@ internal fun StudyApp(
                 )
                 if (result == SnackbarResult.ActionPerformed) model.retryCourseTaskReceipts()
             }
-            SignedInApp(current, model, snackbar, appearance, changeAppearance, checkForUpdate, dashboardOverlay)
+            SignedInApp(
+                current, model, snackbar, appearance, changeAppearance, checkForUpdate, dashboardOverlay,
+                notificationTarget, onNotificationHandled,
+            )
         }
     }
 }
@@ -188,9 +207,27 @@ internal fun SignedInApp(
     changeAppearance: (StudyAppearance) -> Unit,
     checkForUpdate: (() -> Unit)? = null,
     dashboardOverlay: @Composable () -> Unit = {},
+    notificationTarget: NotificationTarget? = null,
+    onNotificationHandled: () -> Unit = {},
 ) {
     val nav = rememberNavController()
     val scope = rememberCoroutineScope()
+    val context = LocalContext.current
+    val notifications by model.notifications.collectAsStateWithLifecycle()
+    val lifecycleOwner = LocalLifecycleOwner.current
+    LaunchedEffect(lifecycleOwner, state.session) {
+        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            model.setNotificationsVisible(true)
+            try {
+                while (true) {
+                    delay(60_000L)
+                    model.refreshNotifications()
+                }
+            } finally {
+                model.setNotificationsVisible(false)
+            }
+        }
+    }
     val latestState by rememberUpdatedState(state)
     val latestAppearance by rememberUpdatedState(appearance)
     val latestAppearanceChange by rememberUpdatedState(changeAppearance)
@@ -207,6 +244,7 @@ internal fun SignedInApp(
         ANNOUNCEMENT_DETAIL -> "公告原文"
         DASHBOARD_TASK_DETAIL -> "任务详情"
         COURSE_TASK_HISTORY -> "任务记录"
+        MESSAGES -> "消息中心"
         WALLET -> "R 点钱包"
         RECHARGE -> "充值与兑换"
         PLATFORM_LOGIN_ROUTE -> loginPlatform?.let { "${it.label}登录" } ?: "平台登录"
@@ -226,6 +264,53 @@ internal fun SignedInApp(
     }
     val openTaskHistory: (DashboardTaskSource) -> Unit = { source ->
         nav.navigate("courses/task-history/${source.name}") { launchSingleTop = true }
+    }
+    val openNotificationSettings: () -> Unit = {
+        val intent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+            .putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        try {
+            context.startActivity(intent)
+        } catch (_: ActivityNotFoundException) {
+            scope.launch { snackbar.showSnackbar("此设备没有可用的通知设置页。") }
+        }
+    }
+    val permissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        model.refreshNotifications()
+        if (!granted) {
+            scope.launch {
+                val result = snackbar.showSnackbar(
+                    message = "未开启系统通知，应用内消息中心仍然可以查看通知。",
+                    actionLabel = "设置",
+                    withDismissAction = true,
+                )
+                if (result == SnackbarResult.ActionPerformed) openNotificationSettings()
+            }
+        }
+    }
+    val requestNotificationPermission: () -> Unit = {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && notifications.needsPermission) {
+            permissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        } else {
+            openNotificationSettings()
+        }
+    }
+    val openNotification: (StudyNotification) -> Unit = { notification ->
+        val source = notification.source
+        if (source != null) {
+            model.markNotificationRead(notification.id)
+            openTask(source, notification.taskId)
+        }
+    }
+    LaunchedEffect(notificationTarget, state.session) {
+        val target = notificationTarget ?: return@LaunchedEffect
+        if (target.sessionId == state.session.localId) {
+            model.markNotificationRead(target.id)
+            openTask(target.source, target.taskId)
+        }
+        onNotificationHandled()
     }
     val openPage: (StudyPage) -> Unit = remember(nav, openStudyPage) {
         { page ->
@@ -288,6 +373,23 @@ internal fun SignedInApp(
                     }
                 },
                 actions = {
+                    if (current != MESSAGES) {
+                        IconButton(onClick = { nav.navigate(MESSAGES) { launchSingleTop = true } }) {
+                            BadgedBox(
+                                badge = {
+                                    if (notifications.unreadCount > 0) {
+                                        Badge {
+                                            Text(
+                                                if (notifications.unreadCount > 99) "99+" else "${notifications.unreadCount}",
+                                            )
+                                        }
+                                    }
+                                },
+                            ) {
+                                Icon(Icons.Outlined.Notifications, contentDescription = "消息中心")
+                            }
+                        }
+                    }
                     if (currentLearningPage != null) {
                         val platform = currentLearningPage.platform
                         TextButton(onClick = { openPlatformLogin(platform) }) { Text("登录${platform.label}") }
@@ -320,6 +422,7 @@ internal fun SignedInApp(
         },
         snackbarHost = { SnackbarHost(snackbar) },
     ) { padding ->
+        Box(Modifier.fillMaxSize()) {
         NavHost(
             navController = nav,
             startDestination = MainTab.DASHBOARD.route,
@@ -405,6 +508,16 @@ internal fun SignedInApp(
                     },
                     stopTask = model::stopChaoxingTask,
                     onSessionExpired = model::expireSession,
+                )
+            }
+            composable(MESSAGES) {
+                LaunchedEffect(Unit) { model.refreshNotifications() }
+                MessageCenterScreen(
+                    state = notifications,
+                    onOpen = openNotification,
+                    onMarkAllRead = model::markAllNotificationsRead,
+                    onRefresh = model::refreshNotifications,
+                    onRequestPermission = requestNotificationPermission,
                 )
             }
             composable(MainTab.SERVICES.route) { ServicesScreen(openPage) }
@@ -615,6 +728,18 @@ internal fun SignedInApp(
                     }
                     else -> Text("请从对应的服务入口打开此页面。", Modifier.padding(20.dp))
                 }
+            }
+        }
+            notifications.banner?.let { banner ->
+                NotificationBanner(
+                    notification = banner,
+                    onOpen = {
+                        model.dismissNotificationBanner()
+                        openNotification(banner)
+                    },
+                    onDismiss = model::dismissNotificationBanner,
+                    modifier = Modifier.align(Alignment.TopCenter).padding(top = padding.calculateTopPadding()),
+                )
             }
         }
     }
