@@ -1,6 +1,8 @@
 package asia.iceleo.study.ui
 
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -19,17 +21,26 @@ import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.Notifications
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Warning
+import androidx.compose.material.icons.outlined.Email
+import androidx.compose.material.icons.outlined.Person
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import asia.iceleo.study.data.StudyNotification
 
 /**
  * 消息中心：查看历史通知、未读数量、已读与一键全部已读。
@@ -39,11 +50,21 @@ import asia.iceleo.study.data.StudyNotification
 @Composable
 internal fun MessageCenterScreen(
     state: NotificationState,
-    onOpen: (StudyNotification) -> Unit,
+    messages: List<InboxMessage>,
+    reads: InboxReadState,
+    onMessage: (InboxMessage) -> Unit,
+    checkForUpdate: (() -> Unit)?,
     onMarkAllRead: () -> Unit,
     onRefresh: () -> Unit,
     onRequestPermission: () -> Unit,
 ) {
+    var filter by rememberSaveable { mutableStateOf(InboxCategory.ALL) }
+    val all = filter == InboxCategory.ALL
+    val visible = if (all) messages else messages.filter { it.target.category == filter }
+    val tasks = all || filter == InboxCategory.TASK
+    val feedback = all || filter == InboxCategory.FEEDBACK
+    val unread = messages.count(reads::unread)
+    val loading = (tasks && state.loading) || (feedback && state.repliesLoading)
     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
         LazyColumn(
             modifier = Modifier.widthIn(max = 640.dp).fillMaxSize(),
@@ -58,76 +79,112 @@ internal fun MessageCenterScreen(
                 ) {
                     Text(
                         when {
-                            state.unreadCount > 0 -> "未读 ${state.unreadCount} 条"
-                            state.items.isEmpty() -> "课程通知"
+                            unread > 0 -> "未读 $unread 条"
+                            messages.isEmpty() -> "我的消息"
                             else -> "全部已读"
                         },
                         style = MaterialTheme.typography.titleMedium,
                     )
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        TextButton(onClick = onRefresh, enabled = !state.loading) {
+                        TextButton(onClick = onRefresh, enabled = !state.loading && !state.repliesLoading) {
                             Icon(Icons.Outlined.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
                             Text("刷新", Modifier.padding(start = 4.dp))
                         }
-                        if (state.unreadCount > 0) {
-                            TextButton(onClick = onMarkAllRead, enabled = !state.loading) {
+                        if (unread > 0) {
+                            TextButton(onClick = onMarkAllRead) {
                                 Text("全部已读")
                             }
                         }
                     }
                 }
             }
-            if (state.needsPermission || !state.systemNotificationsEnabled) {
+            item {
+                Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    InboxCategory.entries.forEach { category ->
+                        FilterChip(selected = category == filter, onClick = { filter = category },
+                            label = { Text(category.label) })
+                    }
+                }
+            }
+            items(visible, key = { it.key }) { message ->
+                MessageCard(
+                    title = message.title, body = message.body, unread = reads.unread(message),
+                    time = message.time, action = message.target.action, category = message.target.category,
+                ) { onMessage(message) }
+            }
+            if (visible.isEmpty()) {
+                when {
+                    filter == InboxCategory.UPDATE && checkForUpdate != null ->
+                        item { MessageNotice("暂无版本更新提醒", action = "检查更新", onAction = checkForUpdate) }
+                    loading -> item { LoadingMessage("正在读取消息") }
+                    (!tasks || state.error == null) && (!feedback || state.repliesError == null) ->
+                        item { MessageNotice(message = "暂无消息") }
+                }
+            }
+            if (tasks && (state.needsPermission || !state.systemNotificationsEnabled)) {
                 item {
                     MessageNotice(
-                        message = "未开启系统通知，App 在后台或关闭时无法提醒你。应用内消息仍然可以查看。",
+                        message = "开启系统通知后，可在后台接收课程完成提醒。",
                         action = "开启通知",
                         onAction = onRequestPermission,
                     )
                 }
             }
-            state.error?.let { message ->
+            if (tasks) state.error?.let { message ->
                 item { MessageNotice(message = message, error = true, action = "重试", onAction = onRefresh) }
             }
-            if (state.loading && state.items.isEmpty()) {
-                item { LoadingMessage("正在读取消息") }
-            }
-            if (!state.loading && state.error == null && state.items.isEmpty()) {
-                item { MessageNotice(message = "暂无消息") }
-            }
-            items(state.items, key = { "${it.source?.name}:${it.taskId}" }) { notification ->
-                MessageCard(notification) { onOpen(notification) }
+            if (feedback) state.repliesError?.let { message ->
+                item { MessageNotice(message = message, error = true, action = "重试", onAction = onRefresh) }
             }
         }
     }
 }
 
 @Composable
-private fun MessageCard(notification: StudyNotification, onClick: () -> Unit) {
+private fun MessageCard(
+    title: String, body: String, unread: Boolean, time: String?, action: String, category: InboxCategory,
+    onClick: () -> Unit,
+) {
     val colors = MaterialTheme.colorScheme
+    val update = category == InboxCategory.UPDATE
     Surface(
         shape = MaterialTheme.shapes.medium,
-        color = if (notification.unread) colors.secondaryContainer else colors.surface,
-        contentColor = if (notification.unread) colors.onSecondaryContainer else colors.onSurface,
+        color = when {
+            update -> colors.primaryContainer
+            unread -> colors.secondaryContainer
+            else -> colors.surfaceContainerLow
+        },
+        contentColor = when {
+            update -> colors.onPrimaryContainer
+            unread -> colors.onSecondaryContainer
+            else -> colors.onSurface
+        },
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(role = Role.Button, onClick = onClick),
+            .semantics { stateDescription = if (unread) "未读" else "已读" }
+            .clickable(role = Role.Button, onClickLabel = action, onClick = onClick),
     ) {
         Row(
             Modifier.padding(16.dp),
             horizontalArrangement = Arrangement.spacedBy(12.dp),
             verticalAlignment = Alignment.Top,
         ) {
-            Icon(Icons.Outlined.Notifications, contentDescription = null, modifier = Modifier.size(20.dp))
+            Icon(when (category) {
+                InboxCategory.UPDATE -> Icons.Outlined.Refresh
+                InboxCategory.ACCOUNT -> Icons.Outlined.Person
+                InboxCategory.FEEDBACK -> Icons.Outlined.Email
+                else -> Icons.Outlined.Notifications
+            }, contentDescription = null, modifier = Modifier.size(20.dp))
             Column(
                 Modifier.weight(1f),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                Text(notification.title, style = MaterialTheme.typography.titleSmall)
-                Text(notification.body, style = MaterialTheme.typography.bodyMedium)
-                RecordTime(notification.completedAt.ifBlank { notification.createdAt }, "完成于")
+                Text(title, style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                Text(body, style = MaterialTheme.typography.bodyMedium, maxLines = 3, overflow = TextOverflow.Ellipsis)
+                time?.let { RecordTime(it) }
+                Text(action, style = MaterialTheme.typography.labelLarge, color = colors.primary)
             }
-            if (notification.unread) {
+            if (unread) {
                 Surface(
                     color = colors.primary,
                     shape = CircleShape,

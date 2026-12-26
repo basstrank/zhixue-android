@@ -1,7 +1,9 @@
 package asia.iceleo.study.ui
 
+import android.os.SystemClock
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import asia.iceleo.study.data.AccountServicesApi
 import asia.iceleo.study.data.AccountSettingsApi
 import asia.iceleo.study.data.ApiProblem
 import asia.iceleo.study.data.AttendanceProof
@@ -61,6 +63,8 @@ internal class StudyViewModel @Inject constructor(
     private var dashboardRequest: Job? = null
     private var courseStopRequest: Job? = null
     private var notificationsRequest: Job? = null
+    private var feedbackRequest: Job? = null
+    private var lastFeedbackCheck: Long? = null
     private var notificationsVisible = false
     private val courseTaskCreationRequests = mutableMapOf<CourseTaskKey, Job>()
     private val logs = TaskLogLoader(
@@ -314,10 +318,44 @@ internal class StudyViewModel @Inject constructor(
         if (visible) refreshNotifications()
     }
 
+    fun refreshInbox(force: Boolean = false) {
+        refreshNotifications()
+        refreshFeedback(force)
+        if (force) {
+            loadDashboardTasks()
+            refreshBalance(force = true)
+        }
+    }
+
+    // The feedback list can include images. Avoid fetching it on every task refresh.
+    private fun refreshFeedback(force: Boolean) {
+        val session = signedIn?.session ?: return
+        if (feedbackRequest?.isActive == true) return
+        val now = SystemClock.elapsedRealtime()
+        if (!force && lastFeedbackCheck?.let { now - it < 15 * 60_000L } == true) return
+        lastFeedbackCheck = now
+        feedbackRequest = viewModelScope.launch {
+            mutableNotifications.update { it.copy(repliesLoading = true, repliesError = null) }
+            try {
+                val records = AccountServicesApi(api, session.accessToken).feedbackRecords()
+                val messages = feedbackMessages(records.items)
+                if (isActiveSession(session)) mutableNotifications.update {
+                    it.copy(replies = messages, repliesLoading = false)
+                }
+            } catch (error: StudyApiException) {
+                if (error.problem == ApiProblem.SESSION_EXPIRED) return@launch expireSession(session)
+                if (isActiveSession(session)) mutableNotifications.update {
+                    it.copy(repliesLoading = false, repliesError = "反馈回复暂时无法刷新。")
+                }
+            }
+        }
+    }
+
     /** 权限和本地历史独立于网络请求，离线时也可以打开通知设置。 */
     fun refreshNotifications() {
         val current = signedIn ?: return
         val center = notificationCenter ?: return
+        if (notificationsVisible) refreshFeedback(force = false)
         mutableNotifications.update {
             it.copy(
                 systemNotificationsEnabled = center.systemNotificationsEnabled(),
@@ -560,6 +598,9 @@ internal class StudyViewModel @Inject constructor(
         announcementsRequest?.cancel()
         dashboardRequest?.cancel()
         notificationsRequest?.cancel()
+        feedbackRequest?.cancel()
+        feedbackRequest = null
+        lastFeedbackCheck = null
         notificationsVisible = false
         mutableNotifications.value = NotificationState()
         logs.cancel()

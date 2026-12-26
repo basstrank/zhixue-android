@@ -1,12 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <integer name="update_announcement_version">22</integer>
+    <integer name="update_announcement_version">23</integer>
     <string name="update_announcement_title">更新公告</string>
     <string name="update_announcement_version_label">知学 %1$s</string>
     <string name="update_announcement_confirm">知道了</string>
     <string-array name="update_announcement_notes">
-        <item>点「稍后」后，下次登录或重启应用恢复登录时会重新检查。有新版本才会提醒。</item>
-        <item>想立即更新，可在「我的」页面的「帮助」区点「检查更新」。</item>
+        <item>更新提示点了「稍后」？打开右上角的消息中心，仍可查看新版说明并检查更新。</item>
+        <item>消息中心新增任务失败、平台登录失效、R 点余额不足和反馈回复提醒。点击消息即可处理。</item>
         <item>充值前请核对收银台金额，金额不符时请勿付款。</item>
     </string-array>
 </resources>

@@ -56,6 +56,7 @@ class MainActivity : ComponentActivity() {
                         appearance = appearance,
                         changeAppearance = settings::select,
                         checkForUpdate = { updates.check(manual = true) },
+                        updateReminder = updates.reminder.collectAsStateWithLifecycle().value,
                         onSignedIn = updates::onSignedIn,
                         dashboardOverlay = {
                             if (!updateState.hasDialog) InstalledUpdateAnnouncement()

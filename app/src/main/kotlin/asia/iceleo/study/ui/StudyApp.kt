@@ -81,6 +81,7 @@ import asia.iceleo.study.data.StudyNotification
 import asia.iceleo.study.data.StudyPage
 import asia.iceleo.study.data.readerKey
 import asia.iceleo.study.notify.NotificationTarget
+import asia.iceleo.study.ui.update.UpdateReminder
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -89,6 +90,7 @@ private const val ANNOUNCEMENT_DETAIL = "announcements/article?title={title}&pub
 private const val DASHBOARD_TASK_DETAIL = "dashboard/task?source={source}&id={id}"
 private const val COURSE_TASK_HISTORY = "courses/task-history/{source}"
 private const val MESSAGES = "messages"
+private const val FEEDBACK_REPLY = "messages/feedback/{id}"
 private const val WALLET = "wallet"
 private const val RECHARGE = "recharge"
 private const val PLATFORM_LOGIN_ROUTE = "platform-login/{platform}"
@@ -114,6 +116,7 @@ internal fun StudyApp(
     dashboardOverlay: @Composable () -> Unit = {},
     notificationTarget: NotificationTarget? = null,
     onNotificationHandled: () -> Unit = {},
+    updateReminder: UpdateReminder? = null,
 ) {
     val state by model.state.collectAsStateWithLifecycle()
     val snackbar = remember { SnackbarHostState() }
@@ -193,7 +196,7 @@ internal fun StudyApp(
             }
             SignedInApp(
                 current, model, snackbar, appearance, changeAppearance, checkForUpdate, dashboardOverlay,
-                notificationTarget, onNotificationHandled,
+                notificationTarget, onNotificationHandled, updateReminder,
             )
         }
     }
@@ -211,12 +214,24 @@ internal fun SignedInApp(
     dashboardOverlay: @Composable () -> Unit = {},
     notificationTarget: NotificationTarget? = null,
     onNotificationHandled: () -> Unit = {},
+    updateReminder: UpdateReminder? = null,
 ) {
     val nav = rememberNavController()
     val ordersTab = rememberSaveable(state.session.localId) { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
     val notifications by model.notifications.collectAsStateWithLifecycle()
+    val reads = remember(state.session.localId) {
+        InboxReadState(context.getSharedPreferences("inbox_reads", Context.MODE_PRIVATE), state.session.localId)
+    }
+    val messages by rememberUpdatedState(
+        remember(state.dashboardTasks, state.learning, state.balance, state.courseTaskReceipts,
+            notifications.replies, notifications.items, updateReminder) {
+            state.inboxMessages(updateReminder, notifications.replies, notifications.items)
+        },
+    )
+    LaunchedEffect(reads, state.learning, state.balance, state.courseTaskReceipts) { reads.clearResolved(state) }
+    val unreadCount = messages.count(reads::unread)
     val lifecycleOwner = LocalLifecycleOwner.current
     LaunchedEffect(lifecycleOwner, state.session) {
         lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
@@ -248,6 +263,7 @@ internal fun SignedInApp(
         DASHBOARD_TASK_DETAIL -> "任务详情"
         COURSE_TASK_HISTORY -> "任务记录"
         MESSAGES -> "消息中心"
+        FEEDBACK_REPLY -> "反馈回复"
         WALLET -> "R 点钱包"
         RECHARGE -> "充值与兑换"
         PLATFORM_LOGIN_ROUTE -> loginPlatform?.let { "${it.label}登录" } ?: "平台登录"
@@ -383,10 +399,10 @@ internal fun SignedInApp(
                         IconButton(onClick = { nav.navigate(MESSAGES) { launchSingleTop = true } }) {
                             BadgedBox(
                                 badge = {
-                                    if (notifications.unreadCount > 0) {
+                                    if (unreadCount > 0) {
                                         Badge {
                                             Text(
-                                                if (notifications.unreadCount > 99) "99+" else "${notifications.unreadCount}",
+                                                if (unreadCount > 99) "99+" else "$unreadCount",
                                             )
                                         }
                                     }
@@ -517,13 +533,43 @@ internal fun SignedInApp(
                 )
             }
             composable(MESSAGES) {
-                LaunchedEffect(Unit) { model.refreshNotifications() }
+                LaunchedEffect(Unit) { model.refreshInbox() }
+                LaunchedEffect(notifications.banner) {
+                    if (notifications.banner != null) model.dismissNotificationBanner()
+                }
                 MessageCenterScreen(
                     state = notifications,
-                    onOpen = openNotification,
-                    onMarkAllRead = model::markAllNotificationsRead,
-                    onRefresh = model::refreshNotifications,
+                    messages = messages,
+                    reads = reads,
+                    onMessage = { message ->
+                        if (message.target !is InboxTarget.Completed) reads.markRead(listOf(message))
+                        when (val target = message.target) {
+                            is InboxTarget.Completed -> openNotification(target.item)
+                            InboxTarget.Update -> checkForUpdate?.invoke()
+                            InboxTarget.Wallet -> openPage(StudyPage.WALLET)
+                            is InboxTarget.Task -> openTask(target.source, target.id)
+                            is InboxTarget.Login -> openPage(target.page)
+                            is InboxTarget.Feedback -> nav.navigate("messages/feedback/${Uri.encode(target.id)}") {
+                                launchSingleTop = true
+                            }
+                        }
+                    },
+                    checkForUpdate = checkForUpdate,
+                    onMarkAllRead = {
+                        reads.markRead(messages)
+                        if (notifications.unreadCount > 0) model.markAllNotificationsRead()
+                    },
+                    onRefresh = { model.refreshInbox(force = true) },
                     onRequestPermission = requestNotificationPermission,
+                )
+            }
+            composable(FEEDBACK_REPLY) { destination ->
+                val session = latestState.session
+                FeedbackReplyScreen(
+                    api = model.api,
+                    session = session,
+                    id = destination.arguments?.getString("id") ?: return@composable,
+                    onSessionExpired = { model.expireSession(session) },
                 )
             }
             composable(MainTab.SERVICES.route) { ServicesScreen(openPage) }
@@ -758,7 +804,7 @@ internal fun SignedInApp(
                 }
             }
         }
-            notifications.banner?.let { banner ->
+            if (current != MESSAGES) notifications.banner?.let { banner ->
                 NotificationBanner(
                     notification = banner,
                     onOpen = {

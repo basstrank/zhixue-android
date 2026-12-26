@@ -2,7 +2,10 @@ package asia.iceleo.study.ui
 
 import android.app.Application
 import androidx.activity.ComponentActivity
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
@@ -101,6 +104,135 @@ class StudyViewModelRegressionTest {
     @After fun finish() {
         cache.allowClear?.complete(Unit)
         main { owner.viewModelStore.clear() }
+    }
+
+    @Test fun postponedVersionRemainsInMessagesAfterMarkAllAndRechecksWhenOpened() {
+        start { path ->
+            when (path) {
+                "/course/tasks", "/chaoxing/task-list", "/course/zhihuishu/tasks", "/icve/tasks" -> 200 to "[]"
+                "/feedback" -> 200 to """{"items":[]}"""
+                else -> error(path)
+            }
+        }
+        val activity = compose.activity
+        val app = activity.application
+        val prefs = app.getSharedPreferences("app_update", 0)
+        val before = prefs.all.toMap()
+        val requests = AtomicInteger()
+        try {
+            prefs.edit().clear().commit()
+            val updates = UpdateViewModel(app, { code, _ ->
+                val offer = UpdateOffer(code + 1, "9.8.7", 1, "ab".repeat(32),
+                    "https://study.iceleo.asia/download/android/test.apk", "优化学习体验", false)
+                UpdateResponse(offer.takeIf { requests.incrementAndGet() <= 2 }, 24)
+            })
+            compose.setContent {
+                ZhixueTheme {
+                    AppUpdate(updates.state.collectAsState().value, updates, activity) {
+                        StudyApp(StudyAppearance.SYSTEM, {}, model, checkForUpdate = { updates.check(true) },
+                            updateReminder = updates.reminder.collectAsState().value,
+                            onSignedIn = updates::onSignedIn)
+                    }
+                }
+            }
+            fun awaitText(text: String) = compose.waitUntil(5_000) {
+                compose.onAllNodesWithText(text).fetchSemanticsNodes().isNotEmpty()
+            }
+            awaitText("稍后")
+            compose.onNodeWithText("稍后").performClick()
+            compose.onNodeWithContentDescription("消息中心").performClick()
+            compose.onNodeWithText("知学 9.8.7 可更新").assertIsDisplayed()
+            compose.onNodeWithText("未读 1 条").assertIsDisplayed()
+            compose.onNodeWithText("全部已读").performClick()
+            compose.onNodeWithText("未读 1 条").assertDoesNotExist()
+            assertEquals(1, requests.get())
+            compose.onNodeWithText("知学 9.8.7 可更新").performClick()
+            awaitText("立即更新")
+            compose.onNodeWithText("稍后").performClick()
+            compose.onNodeWithText("知学 9.8.7 可更新").performClick()
+            awaitText("当前已是最新版本。")
+            compose.onNodeWithText("知道了").performClick()
+            compose.onNodeWithText("知学 9.8.7 可更新").assertDoesNotExist()
+            assertEquals(3, requests.get())
+        } finally {
+            restoreUpdatePrefs(prefs, before)
+        }
+    }
+
+    @Test fun inboxCombinesFailureAndFeedbackAndOpensTheMatchingReply() {
+        start { path ->
+            when (path) {
+                "/course/tasks" -> 200 to """[{"id":"45","course_name":"测试课程","status":"failed"}]"""
+                "/chaoxing/task-list", "/course/zhihuishu/tasks", "/icve/tasks" -> 200 to "[]"
+                "/feedback" -> 200 to """{"items":[{"id":8,"content":"查进度","status":"replied",
+                    "reply_count":1,"replies":[{"content":"已恢复显示","admin":"客服"}]}]}"""
+                else -> 404 to "{}"
+            }
+        }
+        compose.setContent { ZhixueTheme { StudyApp(StudyAppearance.SYSTEM, {}, model) } }
+        fun awaitText(text: String) = compose.waitUntil(5_000) {
+            compose.onAllNodesWithText(text).fetchSemanticsNodes().isNotEmpty()
+        }
+        awaitText("学习服务")
+        compose.onNodeWithContentDescription("消息中心").performClick()
+        awaitText("未读 2 条")
+        compose.onNodeWithText("任务").performClick()
+        compose.onNodeWithText("测试课程").assertIsDisplayed()
+        compose.onNodeWithText("反馈有回复").assertDoesNotExist()
+        compose.onNodeWithText("反馈").performClick()
+        compose.onNodeWithText("反馈有回复").performClick()
+        awaitText("已恢复显示")
+        compose.onNodeWithText("已恢复显示").assertIsDisplayed()
+        compose.onNodeWithContentDescription("返回").performClick()
+        awaitText("未读 1 条")
+    }
+
+    @Test fun accountAndBalanceAlertsBecomeUnreadAgainAfterRecovery() {
+        start { 200 to "[]" }
+        val prefs = compose.activity.getSharedPreferences("inbox_reads", 0)
+        val before = prefs.all.toMap()
+        val owner = session.localId
+        val signedIn = SessionState.SignedIn("fixture@example.com", session)
+        val affected = signedIn.copy(
+            learning = LearningState(catalogs = mapOf(platform to
+                LoadState.Failed("", ApiProblem.PLATFORM_LOGIN_REQUIRED))),
+            balance = LoadState.Ready("0"),
+        )
+        val warnings = affected.inboxMessages(null, emptyList())
+        val state = mutableStateOf(affected)
+        try {
+            InboxReadState(prefs, owner).markRead(warnings)
+            compose.setContent {
+                ZhixueTheme {
+                    SignedInApp(state.value, model, remember { SnackbarHostState() }, StudyAppearance.SYSTEM, {})
+                }
+            }
+            compose.runOnIdle {
+                assertTrue(warnings.none(InboxReadState(prefs, owner)::unread))
+                state.value = signedIn.copy(
+                    learning = LearningState(catalogs = mapOf(platform to LoadState.Ready(emptyList()))),
+                    balance = LoadState.Ready("40"),
+                )
+            }
+            compose.runOnIdle { state.value = affected }
+            compose.onNodeWithText("2").assertIsDisplayed()
+        } finally {
+            restoreUpdatePrefs(prefs, before)
+        }
+    }
+
+    @Test fun localReadsSurviveProcessRecreationAndNeverCrossOwnersOrVersions() {
+        val prefs = compose.activity.getSharedPreferences("fixture_inbox_reads", 0)
+        val first = InboxMessage("update:23", "test", "", InboxTarget.Update)
+        val next = first.copy(key = "update:24")
+        try {
+            InboxReadState(prefs, "first").markRead(listOf(first))
+            assertFalse(InboxReadState(prefs, "first").unread(first))
+            assertTrue(InboxReadState(prefs, "second").unread(first))
+            assertTrue(InboxReadState(prefs, "first").unread(next))
+        } finally {
+            prefs.edit().clear().commit()
+        }
     }
 
     @Test fun laterPromptsAgainWhenTheSameAccountSignsBackIn() {

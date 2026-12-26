@@ -98,6 +98,8 @@ internal class UpdateViewModel private constructor(
     )
     private val mutableState = MutableStateFlow(UpdateUiState(restoring = true))
     val state = mutableState.asStateFlow()
+    private val mutableReminder = MutableStateFlow<UpdateReminder?>(null)
+    val reminder = mutableReminder.asStateFlow()
     private var work: Job? = null
     private var checkJob: Job? = null
     private var installedCode = 0L
@@ -142,6 +144,7 @@ internal class UpdateViewModel private constructor(
             try {
                 running?.cancelAndJoin()
                 if (withContext(Dispatchers.IO) { packages.trustedInstalledSigners().isEmpty() }) {
+                    mutableReminder.value = null
                     manualFeedback = consumePendingManualFeedback(manualFeedback)
                     mutableState.value = UpdateUiState(
                         message = if (manualFeedback) packages.channelUnavailableMessage() else null,
@@ -150,6 +153,7 @@ internal class UpdateViewModel private constructor(
                 }
                 val restored = withContext(Dispatchers.IO) { restore() }
                 val policy = restored.policy
+                mutableReminder.value = restored.reminder
                 // Only wait for local state at startup. A cached block takes effect before
                 // composing any signed-in screens, even when an old APK is waiting.
                 mutableState.update { old ->
@@ -194,6 +198,7 @@ internal class UpdateViewModel private constructor(
 
     private suspend fun applyCheck(result: UpdateCheckResult, restored: RestoredUpdate, manual: Boolean) {
         val response = (result as? UpdateCheckResult.Success)?.response
+        if (response != null) mutableReminder.value = response.offer?.reminder()
         val policy = if (response != null) {
             withContext(Dispatchers.IO) { restoreRequiredPolicy() }
         } else {
@@ -324,6 +329,7 @@ internal class UpdateViewModel private constructor(
         val policy: RequiredWindow?,
         val download: UpdateOffer?,
         val expired: Boolean,
+        val reminder: UpdateReminder?,
     )
 
     private fun restoreRequiredPolicy(): RequiredWindow? =
@@ -345,7 +351,8 @@ internal class UpdateViewModel private constructor(
         if (expired) prefs.edit(commit = true) { remove(KEY_POLICY) }
         downloadId = null
         val download = restoreDownload()
-        return RestoredUpdate(policy, download, expired)
+        val reminder = if (policy == null) scheduleStore.reminderFor(installedCode) ?: download?.reminder() else null
+        return RestoredUpdate(policy, download, expired, reminder)
     }
 
     private fun saveDownload(id: Long, offer: UpdateOffer, clearSnooze: Boolean = false): Boolean {

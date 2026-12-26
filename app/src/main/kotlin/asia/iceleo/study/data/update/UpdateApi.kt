@@ -91,8 +91,8 @@ internal fun UpdateOffer.toSavedJson(): JSONObject = JSONObject()
 /**
  * Serializes a required offer together with the validity window its policy allows.
  *
- * Optional offers are not remembered: only a required update must keep blocking after a restart,
- * and only for as long as the server's check interval says it is still current.
+ * Only a required update can block after a restart. Display-only inbox reminders
+ * are stored separately and never participate in this policy.
  */
 internal fun storedRequiredPolicy(offer: UpdateOffer, intervalHours: Int, now: Long): String? =
     if (!offer.required) {

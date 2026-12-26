@@ -3,8 +3,11 @@ package asia.iceleo.study.ui
 import asia.iceleo.study.data.StudyNotification
 
 /** 消息中心与未读角标使用的状态。 */
-data class NotificationState(
+internal data class NotificationState(
     val items: List<StudyNotification> = emptyList(),
+    val replies: List<InboxMessage> = emptyList(),
+    val repliesLoading: Boolean = false,
+    val repliesError: String? = null,
     val unreadCount: Int = 0,
     /** 需要立刻在应用内提醒的一条通知。 */
     val banner: StudyNotification? = null,

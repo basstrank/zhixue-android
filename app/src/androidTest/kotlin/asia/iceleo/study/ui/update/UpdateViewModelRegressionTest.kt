@@ -61,6 +61,59 @@ class UpdateViewModelRegressionTest {
     }
 
     @Test
+    fun inboxRestoresAnOptionalUpdateOfflineWithoutCreatingADownloadOrBlocking() = withUpdateState {
+        val optional = forced.copy(required = false, changelog = "优化消息")
+        val first = UpdateViewModel(app, { _, _ -> UpdateResponse(optional, 24) }, { now })
+        assertTrue(first.afterCheck { onSignedIn("first") }.visible)
+        instrumentation.runOnMainSync { first.dismiss() }
+        val offline = UpdateViewModel(app, { _, _ -> throw IOException("offline") }, { now + 1 })
+        val state = offline.afterCheck { onSignedIn("first") }
+        assertFalse(state.hasDialog)
+        assertFalse(state.blocksApp)
+        assertNull(state.offer)
+        assertEquals(optional.code, offline.reminder.value?.code)
+        assertEquals("优化消息", offline.reminder.value?.summary)
+        assertFalse(prefs.contains("download"))
+        assertFalse(prefs.contains("requiredPolicy"))
+        val later = UpdateViewModel(app, { _, _ -> UpdateResponse(null, 24) }, { now + 2 })
+        later.afterCheck { check(manual = true) }
+        assertNull(later.reminder.value)
+        assertNull(UpdateSchedulePreferences(prefs).reminderFor(installed))
+    }
+
+    @Test
+    fun previousSnoozeWithoutCachedMetadataCanBeConfirmedOfflineThenReplaced() = withUpdateState {
+        val code = installed + 1
+        prefs.edit().putLong("snoozeUntil", now + 60_000L).putLong("lastSuccessAt", now)
+            .putString("events", """[{"event":"available","fromCode":$installed,"toCode":$code}]""").commit()
+        var online = false
+        val model = UpdateViewModel(app, { _, _ ->
+            if (!online) throw IOException("offline")
+            UpdateResponse(forced.copy(required = false), 24)
+        }, { now })
+        assertFalse(model.afterCheck { onSignedIn("restored") }.hasDialog)
+        assertEquals(code, model.reminder.value?.code)
+        assertTrue(model.reminder.value?.name.isNullOrBlank())
+        online = true
+        assertTrue(model.afterCheck { check(manual = true) }.visible)
+        assertEquals(forced.code, model.reminder.value?.code)
+        assertEquals(forced.name, model.reminder.value?.name)
+    }
+
+    @Test
+    fun installedAndMandatoryUpdatesDoNotLeaveAnOptionalReminder() = withUpdateState {
+        val store = UpdateSchedulePreferences(prefs)
+        val state = UpdateScheduleState(lastSuccessAt = now)
+        val optional = UpdateResponse(forced.copy(required = false), 24)
+        store.saveSuccess(state, optional)
+        assertNull(store.reminderFor(forced.code))
+        assertNull(store.reminderFor(installed))
+        store.saveSuccess(state, optional)
+        store.saveSuccess(state, UpdateResponse(forced, 24))
+        assertNull(store.reminderFor(installed))
+    }
+
+    @Test
     fun laterOnlyMutesTheCurrentLoginAndDoesNotRepeatOnResumeOrRotation() = withUpdateState {
         val optional = forced.copy(required = false)
         val requests = AtomicInteger()

@@ -448,6 +448,27 @@ private fun FeedbackScreen(
     }
 }
 
+/** Open the specific conversation without scrolling past the submission form. */
+@Composable
+fun FeedbackReplyScreen(api: StudyApi, session: StudySession, id: String, onSessionExpired: () -> Unit) {
+    val service = remember(api, session) { AccountServicesApi(api, session.accessToken) }
+    var revision by remember { mutableIntStateOf(0) }
+    val history = serviceState(revision, onSessionExpired) { service.feedbackRecords().items.find { it.id == id } }
+    val images = remember(service) { LruCache<FeedbackDetailKey, List<String>>(1) }
+    ScrollPage {
+        ServiceHeading("我的反馈") { revision++ }
+        ServiceContent(history, "正在读取回复", { revision++ }) { record ->
+            if (record == null) {
+                Text("最近的反馈中找不到这条记录。")
+            } else {
+                var expanded by rememberSaveable(id) { mutableStateOf(false) }
+                FeedbackRecordCard(record, expanded, { expanded = !expanded }, revision, images,
+                    onSessionExpired, service::feedbackDetails)
+            }
+        }
+    }
+}
+
 private data class FeedbackDetailKey(val id: Long, val generation: Int)
 
 @Composable

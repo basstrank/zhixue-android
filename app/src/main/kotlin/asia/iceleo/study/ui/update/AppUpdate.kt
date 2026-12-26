@@ -88,6 +88,9 @@ internal fun AppUpdate(
                         if (offer.required) Text("请更新到新版本后继续使用知学。")
                         offer.size?.let { Text("下载大小约 ${String.format(Locale.ROOT, "%.1f", it / 1048576.0)} MB") }
                         Text(offer.changelog.ifBlank { "本次更新包含若干优化。" })
+                        if (!offer.required) {
+                            Text("点「稍后」后，仍可在消息中心查看更新。", style = MaterialTheme.typography.bodySmall)
+                        }
                     }
                     UpdatePhase.DOWNLOADING -> {
                         Text(if (progress == null) "正在下载更新…" else "正在下载更新 · $progress%")
