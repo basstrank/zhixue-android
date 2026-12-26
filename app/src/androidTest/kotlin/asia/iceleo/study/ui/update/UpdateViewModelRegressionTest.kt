@@ -2,19 +2,25 @@ package asia.iceleo.study.ui.update
 
 import android.app.Application
 import androidx.core.content.pm.PackageInfoCompat
+import androidx.lifecycle.viewModelScope
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import asia.iceleo.study.data.update.UpdateDownload
 import asia.iceleo.study.data.update.UpdateOffer
 import asia.iceleo.study.data.update.UpdateResponse
+import asia.iceleo.study.data.update.storedRequiredPolicy
 import asia.iceleo.study.data.update.toSavedJson
 import java.io.IOException
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.json.JSONObject
@@ -24,6 +30,151 @@ class UpdateViewModelRegressionTest {
     private val instrumentation = InstrumentationRegistry.getInstrumentation()
     private val app = instrumentation.targetContext.applicationContext as Application
     private val prefs = app.getSharedPreferences("app_update", 0)
+
+    @Suppress("DEPRECATION")
+    private val installed = PackageInfoCompat.getLongVersionCode(app.packageManager.getPackageInfo(app.packageName, 0))
+    private val now = 1_800_000_000_000L
+    private val forced = UpdateOffer(
+        installed + 2, "fixture", 1, "ab".repeat(32),
+        "https://study.iceleo.asia/download/android/fixture.apk", "", true,
+    )
+
+    private fun withUpdateState(block: suspend () -> Unit) {
+        val before = prefs.all.toMap()
+        try {
+            prefs.edit().clear().putLong("installedCode", installed).commit()
+            runBlocking { withTimeout(5_000) { block() } }
+        } finally {
+            instrumentation.waitForIdleSync()
+            restorePrefs(before)
+        }
+    }
+
+    private fun saveDownload(offer: UpdateOffer) {
+        val record = JSONObject().put("id", 4_000_000_001L).put("offer", offer.toSavedJson())
+        prefs.edit().putString("download", record.toString()).commit()
+    }
+
+    @Test
+    fun aSnoozedOlderDownloadCannotHideTheActiveMinimumVersion() = withUpdateState {
+        saveDownload(forced.copy(code = installed + 1, required = false))
+        prefs.edit().putString("requiredPolicy", storedRequiredPolicy(forced, 24, now))
+            .putLong("snoozeUntil", now + 60_000).putLong("lastSuccessAt", now).commit()
+        val model = UpdateViewModel(app, { _, _ -> throw IOException() }, { now })
+        instrumentation.runOnMainSync { model.check() }
+        val state = model.state.first { it.visible }
+        assertEquals(forced, state.offer)
+        instrumentation.runOnMainSync { model.dismiss() }
+        assertTrue(model.state.value.visible)
+        assertFalse(prefs.contains("download"))
+    }
+
+    @Test
+    fun aManualCheckCanWithdrawARequiredUpdateDuringItsLifetime() = withUpdateState {
+        var reply = UpdateResponse(forced, 24)
+        val model = UpdateViewModel(app, { _, _ -> reply }, { now })
+        instrumentation.runOnMainSync { model.check() }
+        model.state.first { it.offer == forced }
+        reply = UpdateResponse(null, 24)
+        instrumentation.runOnMainSync { model.check(manual = true) }
+        val state = model.state.first { it.offer == null }
+        assertFalse(state.visible)
+        assertNull(prefs.getString("requiredPolicy", null))
+    }
+
+    @Test
+    fun aFailedRefreshKeepsAValidBlockButReleasesItAtExpiry() = withUpdateState {
+        var time = now
+        val model = UpdateViewModel(app, { _, _ ->
+            if (time == now) UpdateResponse(forced, 1) else throw IOException("offline")
+        }, { time })
+        instrumentation.runOnMainSync { model.check() }
+        model.state.first { it.offer == forced }
+        time += 10_000
+        instrumentation.runOnMainSync { model.check(manual = true) }
+        val offline = model.state.first { it.message != null }
+        assertEquals(forced, offline.offer)
+        assertTrue(offline.visible)
+        time = now + 3_600_000
+        instrumentation.runOnMainSync { model.check() }
+        model.state.first { it.offer == null }
+        assertFalse(prefs.contains("requiredPolicy"))
+    }
+
+    @Test
+    fun aStaleRequiredDownloadCannotRestoreAWithdrawnPolicy() = withUpdateState {
+        saveDownload(forced)
+        prefs.edit().putString("requiredPolicy", storedRequiredPolicy(forced, 1, now - 3_600_000)).commit()
+        val model = UpdateViewModel(app, { _, _ -> UpdateResponse(null, 24) }, { now })
+        instrumentation.runOnMainSync { model.check(manual = true) }
+        val state = model.state.first { it.message != null }
+        assertNull(state.offer)
+        assertFalse(prefs.contains("download"))
+    }
+
+    @Test
+    fun aDuePolicyCheckCanOverrideSnoozeWhenAnOptionalUpdateBecomesRequired() = withUpdateState {
+        prefs.edit().putLong("lastSuccessAt", now - 3_600_000).putInt("intervalHours", 1)
+            .putLong("snoozeUntil", now + 60_000).commit()
+        val model = UpdateViewModel(app, { _, _ -> UpdateResponse(forced, 1) }, { now })
+        instrumentation.runOnMainSync { model.check() }
+        val state = model.state.first { it.visible }
+        assertEquals(forced, state.offer)
+        assertFalse(prefs.contains("snoozeUntil"))
+    }
+
+    @Test
+    fun installingAnIntermediateVersionChecksItsOwnPolicyBeforeReusingAnOldForceFlag() = withUpdateState {
+        prefs.edit().putLong("installedCode", installed - 1)
+            .putString("requiredPolicy", storedRequiredPolicy(forced, 24, now)).commit()
+        val optional = forced.copy(required = false)
+        val model = UpdateViewModel(app, { _, _ -> UpdateResponse(optional, 24) }, { now })
+        instrumentation.runOnMainSync { model.check() }
+        val result = model.state.first { !it.checking && !it.restoring }
+        assertEquals(optional, result.offer)
+        assertFalse(result.blocksApp)
+    }
+
+    @Test
+    fun theSameDownloadSurvivesAChangeToOptionalAcrossARestart() = withUpdateState {
+        saveDownload(forced)
+        prefs.edit().putString("requiredPolicy", storedRequiredPolicy(forced, 24, now)).commit()
+        val optional = forced.copy(required = false)
+        fun newModel() = UpdateViewModel(app, { _, _ -> UpdateResponse(optional, 24) }, { now },
+            readDownloadStatus = { UpdateDownload.Progress(35, paused = true) })
+        val first = newModel()
+        val second = newModel()
+        try {
+            instrumentation.runOnMainSync { first.check(manual = true) }
+            val refreshed = first.state.first { it.percent == 35 }
+            assertFalse(refreshed.blocksApp)
+            instrumentation.runOnMainSync {
+                first.viewModelScope.cancel()
+                second.check()
+            }
+            val restored = second.state.first { !it.checking && !it.restoring }
+            assertEquals(optional, restored.offer)
+            assertEquals(UpdatePhase.DOWNLOADING, restored.phase)
+        } finally {
+            instrumentation.runOnMainSync {
+                first.viewModelScope.cancel()
+                second.viewModelScope.cancel()
+            }
+        }
+    }
+
+    @Test
+    fun aFailedRequiredDownloadCanRefreshToAReplacementBuild() = withUpdateState {
+        saveDownload(forced)
+        prefs.edit().putString("requiredPolicy", storedRequiredPolicy(forced, 24, now))
+            .putLong("lastSuccessAt", now).commit()
+        val replacement = forced.copy(code = installed + 3, sha256 = "cd".repeat(32))
+        val model = UpdateViewModel(app, { _, _ -> UpdateResponse(replacement, 24) }, { now })
+        instrumentation.runOnMainSync { model.check() }
+        model.state.first { it.phase == UpdatePhase.FAILED }
+        instrumentation.runOnMainSync { model.check(manual = true) }
+        assertTrue(model.state.first { it.offer == replacement }.visible)
+    }
 
     @Test
     fun manualCheckDuringAnAutomaticCheckStillShowsNoUpdateFeedback() {
@@ -156,18 +307,20 @@ class UpdateViewModelRegressionTest {
         }
     }
 
-    private fun restorePrefs(before: Map<String, *>) {
-        val edit = prefs.edit().clear()
-        before.forEach { (key, value) ->
-            when (value) {
-                is String -> edit.putString(key, value)
-                is Int -> edit.putInt(key, value)
-                is Long -> edit.putLong(key, value)
-                is Float -> edit.putFloat(key, value)
-                is Boolean -> edit.putBoolean(key, value)
-                is Set<*> -> edit.putStringSet(key, value.filterIsInstance<String>().toSet())
-            }
+    private fun restorePrefs(before: Map<String, *>) = restoreUpdatePrefs(prefs, before)
+}
+
+internal fun restoreUpdatePrefs(prefs: android.content.SharedPreferences, before: Map<String, *>) {
+    val edit = prefs.edit().clear()
+    before.forEach { (key, value) ->
+        when (value) {
+            is String -> edit.putString(key, value)
+            is Int -> edit.putInt(key, value)
+            is Long -> edit.putLong(key, value)
+            is Float -> edit.putFloat(key, value)
+            is Boolean -> edit.putBoolean(key, value)
+            is Set<*> -> edit.putStringSet(key, value.filterIsInstance<String>().toSet())
         }
-        edit.commit()
     }
+    edit.commit()
 }

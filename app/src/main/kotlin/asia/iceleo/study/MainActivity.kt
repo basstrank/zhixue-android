@@ -9,8 +9,6 @@ import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.core.view.WindowCompat
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import asia.iceleo.study.notify.NotificationTarget
@@ -46,9 +44,6 @@ class MainActivity : ComponentActivity() {
             ZhixueTheme(appearance) {
                 val updates: UpdateViewModel = viewModel()
                 val updateState by updates.state.collectAsStateWithLifecycle()
-                // Cold start, returning to the foreground and signing in all funnel through check();
-                // the stored interval and snooze window decide whether a request is actually made.
-                LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { updates.check() }
                 val dark = LocalStudyDarkTheme.current
                 SideEffect {
                     WindowCompat.getInsetsController(window, window.decorView).apply {
@@ -56,18 +51,19 @@ class MainActivity : ComponentActivity() {
                         isAppearanceLightNavigationBars = !dark
                     }
                 }
-                StudyApp(
-                    appearance = appearance,
-                    changeAppearance = settings::select,
-                    checkForUpdate = { updates.check(manual = true) },
-                    onSignedIn = { updates.check() },
-                    dashboardOverlay = {
-                        if (!updateState.hasDialog) InstalledUpdateAnnouncement()
-                    },
-                    notificationTarget = notificationTarget.value,
-                    onNotificationHandled = { notificationTarget.value = null },
-                )
-                AppUpdate(updateState, updates, this)
+                AppUpdate(updateState, updates, this) {
+                    StudyApp(
+                        appearance = appearance,
+                        changeAppearance = settings::select,
+                        checkForUpdate = { updates.check(manual = true) },
+                        onSignedIn = { updates.check() },
+                        dashboardOverlay = {
+                            if (!updateState.hasDialog) InstalledUpdateAnnouncement()
+                        },
+                        notificationTarget = notificationTarget.value,
+                        onNotificationHandled = { notificationTarget.value = null },
+                    )
+                }
             }
         }
     }

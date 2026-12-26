@@ -4,12 +4,15 @@ import android.content.ActivityNotFoundException
 import androidx.activity.ComponentActivity
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -23,12 +26,36 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
+import asia.iceleo.study.BuildConfig
 import java.util.Locale
+import kotlinx.coroutines.delay
 
 @Composable
-internal fun AppUpdate(state: UpdateUiState, model: UpdateViewModel, activity: ComponentActivity) {
+internal fun AppUpdate(
+    state: UpdateUiState,
+    model: UpdateViewModel,
+    activity: ComponentActivity,
+    content: @Composable () -> Unit,
+) {
     LaunchedEffect(model) { model.check() }
-    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { model.check() }
+    var canInstall by remember { mutableStateOf(activity.packageManager.canRequestPackageInstalls()) }
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
+        canInstall = activity.packageManager.canRequestPackageInstalls()
+        model.check()
+    }
+    // Re-evaluate even if the user leaves this screen open through the policy deadline.
+    LaunchedEffect(state.requiredUntil, state.checking, state.phase) {
+        val until = state.requiredUntil ?: return@LaunchedEffect
+        if (!state.checking && state.phase != UpdatePhase.VERIFYING) {
+            delay(model.timeUntilRefresh(until))
+            model.check()
+        }
+    }
+    if (state.blocksApp) {
+        Surface(Modifier.fillMaxSize()) {}
+    } else {
+        content()
+    }
     val offer = state.offer
     if (!state.visible || offer == null) {
         state.message?.let {
@@ -41,22 +68,26 @@ internal fun AppUpdate(state: UpdateUiState, model: UpdateViewModel, activity: C
         }
         return
     }
-    var launchFailure by remember(offer) { mutableStateOf(false) }
+    var launchFailure by remember(offer, canInstall) { mutableStateOf(false) }
     val progress = state.percent
     AlertDialog(
         onDismissRequest = { model.dismiss() },
         properties = DialogProperties(dismissOnBackPress = !offer.required, dismissOnClickOutside = !offer.required),
         title = { Text(if (offer.required) "需要更新知学" else "知学 ${offer.name}") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (offer.required) {
+                    Text(
+                        "当前版本 ${BuildConfig.VERSION_NAME}  →  ${offer.name}",
+                        color = MaterialTheme.colorScheme.primary,
+                        style = MaterialTheme.typography.titleSmall,
+                    )
+                }
                 when (state.phase) {
                     UpdatePhase.AVAILABLE -> {
-                        if (offer.required) Text("当前版本已停止支持，请更新至 ${offer.name} 后继续使用。")
+                        if (offer.required) Text("请更新到新版本后继续使用知学。")
                         offer.size?.let { Text("下载大小约 ${String.format(Locale.ROOT, "%.1f", it / 1048576.0)} MB") }
-                        Text(
-                            offer.changelog.ifBlank { "本次更新包含若干优化。" },
-                            Modifier.heightIn(max = 144.dp).verticalScroll(rememberScrollState()),
-                        )
+                        Text(offer.changelog.ifBlank { "本次更新包含若干优化。" })
                     }
                     UpdatePhase.DOWNLOADING -> {
                         Text(if (progress == null) "正在下载更新…" else "正在下载更新 · $progress%")
@@ -68,19 +99,27 @@ internal fun AppUpdate(state: UpdateUiState, model: UpdateViewModel, activity: C
                         LinearProgressIndicator(Modifier.fillMaxWidth())
                     }
                     UpdatePhase.READY -> Text(
-                        "安装包已校验。若系统要求授权，请在设置中允许知学安装应用，返回后再次点「安装更新」。",
+                        if (canInstall) "安装包已通过校验，可以安装更新。"
+                        else "安装包已通过校验。请在系统设置中允许知学安装应用，返回后点「安装更新」。",
                     )
                     else -> Unit
                 }
-                state.message?.let { Text(it) }
+                state.message?.let { Text(it, color = MaterialTheme.colorScheme.error) }
                 if (launchFailure) Text("无法打开系统安装界面，请检查手机的安装设置。")
+                if (offer.required && state.phase != UpdatePhase.VERIFYING) {
+                    TextButton(enabled = !state.checking, onClick = { model.check(manual = true) }) {
+                        Text(if (state.checking) "正在检查…" else "重新检查")
+                    }
+                }
             }
         },
         confirmButton = {
             when (state.phase) {
-                UpdatePhase.AVAILABLE -> TextButton(onClick = model::startDownload) { Text("立即更新") }
-                UpdatePhase.FAILED -> TextButton(onClick = { model.check(manual = true) }) { Text("重试") }
-                UpdatePhase.READY -> TextButton(onClick = {
+                UpdatePhase.AVAILABLE -> Button(enabled = !state.checking, onClick = model::startDownload) { Text("立即更新") }
+                UpdatePhase.FAILED -> Button(enabled = !state.checking, onClick = {
+                    if (offer.required) model.startDownload() else model.check(manual = true)
+                }) { Text(if (offer.required) "重新下载" else "重试") }
+                UpdatePhase.READY -> Button(enabled = !state.checking, onClick = {
                     launchFailure = try {
                         model.installIntent()?.let { activity.startActivity(it) }
                         false
@@ -91,7 +130,7 @@ internal fun AppUpdate(state: UpdateUiState, model: UpdateViewModel, activity: C
                     } catch (_: IllegalArgumentException) {
                         true
                     }
-                }) { Text("安装更新") }
+                }) { Text(if (canInstall) "安装更新" else "允许安装") }
                 else -> Unit
             }
         },

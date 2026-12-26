@@ -138,6 +138,7 @@ class RechargeCheckoutTest {
         compose.onNodeWithText("确认下单  ¥18").performScrollTo().performClick()
         waitFor("订单号 TEST01")
         compose.onNodeWithText("订单状态 待支付").assertIsDisplayed()
+        compose.onNodeWithText("金额不符时请勿付款", substring = true).assertExists()
         assertEquals(1, submitted.size)
         val request = JSONObject(submitted.single())
         assertEquals("wxpay", request.getString("pay_type"))

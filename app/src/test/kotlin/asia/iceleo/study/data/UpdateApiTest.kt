@@ -25,6 +25,27 @@ class UpdateApiTest {
     }
 
     @Test
+    fun rejectsAnUnreachableMinimumOrNonIntegralVersionInsteadOfLockingTheApp() {
+        for ((key, number) in listOf(
+            "minSupportedVersionCode" to 16, "minSupportedVersionCode" to -1,
+            "minSupportedVersionCode" to 14.9, "versionCode" to 15.9, "versionCode" to "15",
+        )) {
+            val response = response().put("force", true)
+            response.getJSONObject("latest").put(key, number)
+            assertThrows("$key=$number", IOException::class.java) { parseUpdateResponse(response, 14) }
+        }
+    }
+
+    @Test
+    fun anIntermediateUpgradeThatMeetsTheMinimumIsNoLongerForcedByTheCache() {
+        val json = response()
+        json.getJSONObject("latest").put("minSupportedVersionCode", 14)
+        val saved = requireNotNull(parseUpdateResponse(json, 13).offer).toSavedJson()
+        assertTrue(requireNotNull(parseUpdateResponse(saved, 13).offer).required)
+        assertFalse(requireNotNull(parseUpdateResponse(saved, 14).offer).required)
+    }
+
+    @Test
     fun ignoresUnpublishedCurrentAndOlderReleases() {
         assertNull(parseUpdateResponse(response().put("update_available", false), 14).offer)
         assertNull(parseUpdateResponse(response(), 15).offer)

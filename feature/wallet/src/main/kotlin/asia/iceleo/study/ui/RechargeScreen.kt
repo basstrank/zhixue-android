@@ -1,16 +1,19 @@
 package asia.iceleo.study.ui
 
-import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -32,11 +35,15 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
@@ -65,6 +72,15 @@ fun RechargeScreen(
     val focus = LocalFocusManager.current
     val redeeming = state.redemption == LoadState.Loading
     val canRedeem = state.acceptsCode(code)
+    val redeemAction = remember { BringIntoViewRequester() }
+    val keyboardHeight = WindowInsets.ime.getBottom(LocalDensity.current)
+    LaunchedEffect(canRedeem, keyboardHeight) {
+        if (canRedeem) {
+            // Focusing the field alone can leave the action below the keyboard.
+            withFrameNanos { }
+            redeemAction.bringIntoView()
+        }
+    }
     val submit = {
         if (canRedeem) {
             focus.clearFocus()
@@ -80,7 +96,7 @@ fun RechargeScreen(
         RechargeOptions(state, refreshTiers, startRecharge, closeCheckout, openOrders)
         Surface(shape = MaterialTheme.shapes.large, modifier = Modifier.fillMaxWidth()) {
             Column(
-                Modifier.animateContentSize().padding(18.dp),
+                Modifier.padding(18.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 SectionTitle("兑换 R 点")
@@ -101,16 +117,16 @@ fun RechargeScreen(
                 Button(
                     enabled = canRedeem,
                     onClick = submit,
-                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).bringIntoViewRequester(redeemAction),
                 ) {
                     Text(if (redeeming) "正在兑换…" else "确认兑换")
                 }
                 when (val result = state.redemption) {
-                    is LoadState.Ready -> Text(
+                    is LoadState.Ready -> RedemptionResult(
                         "兑换成功，${result.value.toPlainString()} R 点已到账。",
-                        color = MaterialTheme.colorScheme.tertiary,
+                        failed = false,
                     )
-                    is LoadState.Failed -> Text(result.message, color = MaterialTheme.colorScheme.error)
+                    is LoadState.Failed -> RedemptionResult(result.message, failed = true)
                     else -> Unit
                 }
             }
@@ -128,6 +144,24 @@ fun RechargeScreen(
             onPaid = onPaid,
             onDismiss = closeCheckout,
         )
+    }
+}
+
+@Composable
+private fun RedemptionResult(message: String, failed: Boolean) {
+    val receipt = remember { BringIntoViewRequester() }
+    Text(
+        message,
+        modifier = Modifier
+            .bringIntoViewRequester(receipt)
+            .padding(bottom = 8.dp)
+            .semantics { liveRegion = LiveRegionMode.Polite },
+        color = if (failed) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.tertiary,
+    )
+    LaunchedEffect(message, failed) {
+        // Wait for the receipt to be measured before scrolling its parent.
+        withFrameNanos { }
+        receipt.bringIntoView()
     }
 }
 

@@ -280,6 +280,15 @@ class UpdateRetryTest {
     }
 
     @Test
+    fun postponingAnOfferDoesNotExtendAShorterServerCheckInterval() {
+        val state = UpdateScheduleState(
+            lastSuccessAt = 1000, intervalHours = 1, snoozeUntil = 1000 + 86_400_000L,
+        )
+        assertFalse(isAutomaticCheckDue(state, 3_600_999))
+        assertTrue(isAutomaticCheckDue(state, 3_601_000))
+    }
+
+    @Test
     fun clockRollbackMakesStaleTimestampsRetryInsteadOfBlocking() {
         val failure = UpdateScheduleState(
             installId = "install",

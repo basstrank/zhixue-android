@@ -33,6 +33,14 @@ class UpdatePolicyTest {
     }
 
     @Test
+    fun invalidFutureExpiryCannotKeepTheDeviceLockedAfterAClockRollback() {
+        val raw = storedRequiredPolicy(required, 24, 10_000L)
+        assertNull(readRequiredPolicy(raw, 15, 1_000L))
+        val corrupt = org.json.JSONObject(raw!!).put("validUntil", Long.MAX_VALUE).toString()
+        assertNull(readRequiredPolicy(corrupt, 15, 10_001L))
+    }
+
+    @Test
     fun aPolicyIsExpiredAtItsWindowBoundary() {
         val raw = storedRequiredPolicy(required, intervalHours = 24, now = 1_000)
 

@@ -2,7 +2,10 @@ package asia.iceleo.study.ui.update
 
 import android.content.SharedPreferences
 import androidx.core.content.edit
+import asia.iceleo.study.data.update.UpdateResponse
+import asia.iceleo.study.data.update.storedRequiredPolicy
 
+internal const val KEY_POLICY = "requiredPolicy"
 private const val KEY_INSTALL_ID = "installId"
 private const val KEY_LAST_SUCCESS = "lastSuccessAt"
 private const val KEY_INTERVAL_HOURS = "intervalHours"
@@ -30,24 +33,26 @@ internal class UpdateSchedulePreferences(private val prefs: SharedPreferences) :
     }
 
     override fun saveSchedule(state: UpdateScheduleState) {
-        prefs.edit {
-            if (state.lastSuccessAt == null) {
-                remove(KEY_LAST_SUCCESS)
-            } else {
-                putLong(KEY_LAST_SUCCESS, state.lastSuccessAt)
-            }
-            putInt(KEY_INTERVAL_HOURS, state.intervalHours.coerceIn(1, 168))
-            if (state.failureCount <= 0) {
-                remove(KEY_FAILURE_COUNT)
-            } else {
-                putInt(KEY_FAILURE_COUNT, state.failureCount)
-            }
-            if (state.lastFailureAt == null) {
-                remove(KEY_LAST_FAILURE)
-            } else {
-                putLong(KEY_LAST_FAILURE, state.lastFailureAt)
-            }
+        prefs.edit { writeSchedule(state) }
+    }
+
+    // Never persist a successful check interval without the corresponding policy.
+    override fun saveSuccess(state: UpdateScheduleState, response: UpdateResponse) {
+        val required = response.offer?.let {
+            storedRequiredPolicy(it, state.intervalHours, requireNotNull(state.lastSuccessAt))
         }
+        prefs.edit(commit = true) {
+            writeSchedule(state)
+            putString(KEY_POLICY, required)
+            if (required != null) remove(KEY_SNOOZE)
+        }
+    }
+
+    private fun SharedPreferences.Editor.writeSchedule(state: UpdateScheduleState) {
+        if (state.lastSuccessAt == null) remove(KEY_LAST_SUCCESS) else putLong(KEY_LAST_SUCCESS, state.lastSuccessAt)
+        putInt(KEY_INTERVAL_HOURS, state.intervalHours.coerceIn(1, 168))
+        if (state.failureCount <= 0) remove(KEY_FAILURE_COUNT) else putInt(KEY_FAILURE_COUNT, state.failureCount)
+        if (state.lastFailureAt == null) remove(KEY_LAST_FAILURE) else putLong(KEY_LAST_FAILURE, state.lastFailureAt)
     }
 
     override fun clearLegacyLastCheck() {

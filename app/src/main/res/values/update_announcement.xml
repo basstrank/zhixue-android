@@ -1,11 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <integer name="update_announcement_version">20</integer>
+    <integer name="update_announcement_version">21</integer>
     <string name="update_announcement_title">更新公告</string>
     <string name="update_announcement_version_label">知学 %1$s</string>
     <string name="update_announcement_confirm">知道了</string>
     <string-array name="update_announcement_notes">
-        <item>在「R 点钱包」中选择「充值与兑换」，可查看套餐、赠送点数和支付方式。</item>
-        <item>核对订单后前往收银台付款，返回知学即可查询到账状态。也可以继续使用兑换码。</item>
+        <item>在「R 点钱包」中可选套餐在线充值，也可使用兑换码。付款前请核对收银台金额，金额不符时请勿付款。</item>
+        <item>兑换后自动显示到账结果或失败原因，小屏手机也能看清提示。</item>
+        <item>遇到必须更新的版本时，可重新检查更新，下载失败后可直接重试。</item>
     </string-array>
 </resources>

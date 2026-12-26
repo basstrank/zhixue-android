@@ -13,6 +13,7 @@ import android.os.ParcelFileDescriptor
 import android.provider.Settings
 import androidx.core.content.FileProvider
 import androidx.core.content.pm.PackageInfoCompat
+import androidx.core.net.toUri
 import asia.iceleo.study.BuildConfig
 import java.io.File
 import java.io.IOException
@@ -36,7 +37,7 @@ internal class UpdatePackage(private val context: Context) {
             ?: throw IOException("Download directory is unavailable")
         val directory = File(external, "updates")
         if (!directory.isDirectory && !directory.mkdirs()) throw IOException("Cannot create download directory")
-        val request = DownloadManager.Request(Uri.parse(offer.url))
+        val request = DownloadManager.Request(offer.url.toUri())
             .setTitle("知学 ${offer.name}")
             .setDescription("正在下载更新")
             .setMimeType(APK_MIME)

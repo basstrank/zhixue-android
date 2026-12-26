@@ -19,9 +19,17 @@ internal data class UpdateOffer(
     val url: String,
     val changelog: String,
     val required: Boolean,
+    // Keep the threshold when 'required' was derived from the installed version.
+    val minimumCode: Long = 0L,
 )
 
 internal data class UpdateResponse(val offer: UpdateOffer?, val intervalHours: Int)
+
+private fun Any?.integerValue(): Long? = when (this) {
+    is Int -> toLong()
+    is Long -> this
+    else -> null
+}
 
 internal fun parseUpdateResponse(json: JSONObject, installedCode: Long): UpdateResponse {
     val interval = json.optJSONObject("policy")?.optInt("checkIntervalHours", 24)
@@ -30,8 +38,8 @@ internal fun parseUpdateResponse(json: JSONObject, installedCode: Long): UpdateR
     if (available !is Boolean) throw IOException("Invalid update response")
     if (!available) return UpdateResponse(null, interval)
     val latest = json.optJSONObject("latest") ?: throw IOException("Missing update metadata")
-    val code = latest.optLong("versionCode", 0)
-    if (code <= 0) throw IOException("Invalid update version")
+    val code = latest.opt("versionCode").integerValue()
+        ?.takeIf { it in 1..Int.MAX_VALUE.toLong() } ?: throw IOException("Invalid update version")
     if (code <= installedCode) return UpdateResponse(null, interval)
     val sha256 = latest.optString("sha256")
     val url = latest.optString("downloadUrl")
@@ -49,8 +57,7 @@ internal fun parseUpdateResponse(json: JSONObject, installedCode: Long): UpdateR
     if (size < 0 || size > MAX_APK_BYTES) throw IOException("Invalid update size")
     val minSupported = when (val raw = latest.opt("minSupportedVersionCode")) {
         null, JSONObject.NULL -> 0L
-        is Number -> raw.toLong()
-        else -> throw IOException("Invalid update metadata")
+        else -> raw.integerValue()?.takeIf { it in 0..code } ?: throw IOException("Invalid update minimum")
     }
     val force = when (val raw = json.opt("force")) {
         null, JSONObject.NULL -> false
@@ -63,6 +70,7 @@ internal fun parseUpdateResponse(json: JSONObject, installedCode: Long): UpdateR
             size.takeIf { it > 0 }, sha256.lowercase(), url,
             latest.optString("changelog").take(12_000),
             force || installedCode < minSupported,
+            if (force) 0L else minSupported,
         ),
         interval,
     )
@@ -70,9 +78,10 @@ internal fun parseUpdateResponse(json: JSONObject, installedCode: Long): UpdateR
 
 internal fun UpdateOffer.toSavedJson(): JSONObject = JSONObject()
     .put("update_available", true)
-    .put("force", required)
+    .put("force", required && minimumCode == 0L)
     .put("latest", JSONObject()
         .put("versionCode", code)
+        .put("minSupportedVersionCode", minimumCode)
         .put("versionName", name)
         .put("sizeBytes", size)
         .put("sha256", sha256)
@@ -91,6 +100,7 @@ internal fun storedRequiredPolicy(offer: UpdateOffer, intervalHours: Int, now: L
     } else {
         JSONObject()
             .put("offer", offer.toSavedJson())
+            .put("checkedAt", now)
             .put("validUntil", now + intervalHours.coerceIn(1, 168) * 3_600_000L)
             .toString()
     }
@@ -102,13 +112,21 @@ internal fun storedRequiredPolicy(offer: UpdateOffer, intervalHours: Int, now: L
  * window. Callers drop the stored value in those cases so a withdrawn, superseded or expired policy
  * can never keep blocking the app.
  */
-internal fun readRequiredPolicy(raw: String?, installedCode: Long, now: Long): UpdateOffer? {
+internal fun readRequiredPolicy(raw: String?, installedCode: Long, now: Long): UpdateOffer? =
+    readRequiredWindow(raw, installedCode, now)?.offer
+
+internal data class RequiredWindow(val offer: UpdateOffer, val validUntil: Long)
+
+internal fun readRequiredWindow(raw: String?, installedCode: Long, now: Long): RequiredWindow? {
     if (raw.isNullOrBlank()) return null
     val record = runCatching { JSONObject(raw) }.getOrNull() ?: return null
-    if (record.optLong("validUntil", 0) <= now) return null
+    val until = record.opt("validUntil").integerValue() ?: return null
+    // Older records only have validUntil. Even those must fit the maximum seven-day window.
+    val start = if (record.has("checkedAt")) record.opt("checkedAt").integerValue() ?: return null else now
+    if (start > now || until <= now || until - start !in 1..168 * 3_600_000L) return null
     val savedOffer = record.optJSONObject("offer") ?: return null
     val offer = runCatching { parseUpdateResponse(savedOffer, installedCode).offer }.getOrNull() ?: return null
-    return offer.takeIf { it.required && it.code > installedCode }
+    return if (offer.required) RequiredWindow(offer, until) else null
 }
 
 internal fun checkForUpdate(installedCode: Long, installId: String): UpdateResponse {
@@ -120,7 +138,7 @@ internal fun checkForUpdate(installedCode: Long, installId: String): UpdateRespo
         connection.instanceFollowRedirects = false
         connection.useCaches = false
         return when (connection.responseCode) {
-            304 -> UpdateResponse(null, 24)
+            // We never send a conditional request. Only an explicit response can withdraw a policy.
             200 -> connection.inputStream.buffered().use { input ->
                 val output = java.io.ByteArrayOutputStream()
                 val buffer = ByteArray(4096)

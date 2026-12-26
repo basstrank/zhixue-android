@@ -324,7 +324,7 @@ internal fun RechargeOrderDialog(
                         Text("支付方式  ${checkout.method.label}")
                         Text(
                             if (opened) "如果已付款，请等待到账确认，勿重复付款。"
-                            else "将在收银台完成付款。付款后请返回知学查看到账结果。",
+                            else "请核对收银台金额，金额不符时请勿付款。付款后请返回知学查看到账结果。",
                             style = MaterialTheme.typography.bodyMedium,
                         )
                         if (launchFailed) Text("无法打开收银台，请检查浏览器后重试。", color = MaterialTheme.colorScheme.error)

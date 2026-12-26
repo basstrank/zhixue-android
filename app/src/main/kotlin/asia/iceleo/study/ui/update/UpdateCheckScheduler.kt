@@ -39,6 +39,8 @@ internal interface UpdateScheduleStore {
     /** Persists check scheduling state; the install id and the user's snooze are separate keys. */
     fun saveSchedule(state: UpdateScheduleState)
 
+    fun saveSuccess(state: UpdateScheduleState, response: UpdateResponse) = saveSchedule(state)
+
     fun clearLegacyLastCheck()
 
     fun clearSnooze()
@@ -60,7 +62,8 @@ internal fun isUpdateSnoozed(snoozeUntil: Long, now: Long): Boolean =
     snoozeUntil - now in 1..DAY_MS
 
 internal fun isAutomaticCheckDue(state: UpdateScheduleState, now: Long): Boolean {
-    if (isUpdateSnoozed(state.snoozeUntil, now)) return false
+    // Snooze optional UI, not a new minimum version at the next server check.
+    if (state.lastSuccessAt == null && state.failureCount == 0 && isUpdateSnoozed(state.snoozeUntil, now)) return false
 
     if (state.failureCount > 0) {
         val failedAt = state.lastFailureAt ?: return true
@@ -117,13 +120,14 @@ internal class UpdateCheckScheduler(
                 return UpdateCheckResult.Failed
             }
 
-            store.saveSchedule(
+            store.saveSuccess(
                 state.copy(
                     lastSuccessAt = clock(),
                     intervalHours = response.intervalHours.coerceIn(1, UPDATE_MAX_INTERVAL_HOURS),
                     failureCount = 0,
                     lastFailureAt = null,
                 ),
+                response,
             )
             return UpdateCheckResult.Success(response)
         } finally {
