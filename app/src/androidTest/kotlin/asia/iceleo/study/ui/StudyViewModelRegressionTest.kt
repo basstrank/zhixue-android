@@ -1,9 +1,12 @@
 package asia.iceleo.study.ui
 
+import android.app.Application
+import androidx.activity.ComponentActivity
+import androidx.compose.runtime.collectAsState
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
-import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
@@ -17,6 +20,11 @@ import androidx.lifecycle.viewmodel.viewModelFactory
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import asia.iceleo.study.data.*
+import asia.iceleo.study.data.update.UpdateOffer
+import asia.iceleo.study.data.update.UpdateResponse
+import asia.iceleo.study.ui.update.AppUpdate
+import asia.iceleo.study.ui.update.UpdateViewModel
+import asia.iceleo.study.ui.update.restoreUpdatePrefs
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.net.HttpURLConnection
@@ -36,7 +44,7 @@ import org.junit.runner.RunWith
 
 @RunWith(AndroidJUnit4::class)
 class StudyViewModelRegressionTest {
-    @get:Rule val compose = createComposeRule()
+    @get:Rule val compose = createAndroidComposeRule<ComponentActivity>()
 
     private val owner = object : ViewModelStoreOwner { override val viewModelStore = ViewModelStore() }
     private val platform = LearningPlatform.CHAOXING
@@ -93,6 +101,53 @@ class StudyViewModelRegressionTest {
     @After fun finish() {
         cache.allowClear?.complete(Unit)
         main { owner.viewModelStore.clear() }
+    }
+
+    @Test fun laterPromptsAgainWhenTheSameAccountSignsBackIn() {
+        start { path ->
+            when (path) {
+                "/auth/login" -> 200 to """{"access_token":"next-session"}"""
+                "/points/ledger", "/points/orders" -> 200 to """{"items":[]}"""
+                "/course/tasks", "/chaoxing/task-list", "/course/zhihuishu/tasks", "/icve/tasks" -> 200 to "[]"
+                else -> error(path)
+            }
+        }
+        val activity = compose.activity
+        val app = activity.applicationContext as Application
+        val prefs = app.getSharedPreferences("app_update", 0)
+        val before = prefs.all.toMap()
+        val requests = AtomicInteger()
+        try {
+            prefs.edit().clear().commit()
+            val updates = UpdateViewModel(app, { code, _ ->
+                requests.incrementAndGet()
+                UpdateResponse(UpdateOffer(code + 1, "fixture", 1, "ab".repeat(32),
+                    "https://study.iceleo.asia/download/android/test.apk", "修复登录提醒", false), 24)
+            })
+            compose.setContent {
+                ZhixueTheme {
+                    AppUpdate(updates.state.collectAsState().value, updates, activity) {
+                        StudyApp(StudyAppearance.SYSTEM, {}, model, onSignedIn = updates::onSignedIn)
+                    }
+                }
+            }
+            fun awaitText(text: String) = compose.waitUntil(5_000) {
+                compose.onAllNodesWithText(text).fetchSemanticsNodes().isNotEmpty()
+            }
+            awaitText("稍后")
+            compose.onNodeWithText("稍后").performClick()
+            compose.onNodeWithText("立即更新").assertDoesNotExist()
+            main { model.signOut() }
+            awaitText("登录知学")
+            compose.onNodeWithText("立即更新").assertDoesNotExist()
+            main { model.signIn("fixture@example.com", "fixture-password") }
+            awaitText("立即更新")
+            compose.onNodeWithText("知学 fixture").assertIsDisplayed()
+            compose.onNodeWithText("稍后").assertIsDisplayed()
+            assertEquals(2, requests.get())
+        } finally {
+            restoreUpdatePrefs(prefs, before)
+        }
     }
 
     private fun openChaoxingCourse(createTask: () -> Pair<Int, String>) {

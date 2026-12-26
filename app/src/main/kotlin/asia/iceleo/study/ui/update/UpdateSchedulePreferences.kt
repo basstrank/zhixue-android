@@ -15,6 +15,8 @@ private const val KEY_SNOOZE = "snoozeUntil"
 private const val KEY_LEGACY_LAST_CHECK = "lastCheck"
 
 internal class UpdateSchedulePreferences(private val prefs: SharedPreferences) : UpdateScheduleStore {
+    val snoozeUntil: Long get() = prefs.getLong(KEY_SNOOZE, 0L)
+
     override fun load(): UpdateScheduleState = UpdateScheduleState(
         installId = prefs.getString(KEY_INSTALL_ID, null)?.takeIf { it.isNotBlank() },
         lastSuccessAt = prefs.getLong(KEY_LAST_SUCCESS, 0L)
@@ -23,7 +25,7 @@ internal class UpdateSchedulePreferences(private val prefs: SharedPreferences) :
         failureCount = prefs.getInt(KEY_FAILURE_COUNT, 0).coerceAtLeast(0),
         lastFailureAt = prefs.getLong(KEY_LAST_FAILURE, 0L)
             .takeIf { prefs.contains(KEY_LAST_FAILURE) && it > 0L },
-        snoozeUntil = prefs.getLong(KEY_SNOOZE, 0L),
+        snoozeUntil = snoozeUntil,
         legacyLastCheck = prefs.getLong(KEY_LEGACY_LAST_CHECK, 0L)
             .takeIf { prefs.contains(KEY_LEGACY_LAST_CHECK) },
     )
@@ -44,7 +46,7 @@ internal class UpdateSchedulePreferences(private val prefs: SharedPreferences) :
         prefs.edit(commit = true) {
             writeSchedule(state)
             putString(KEY_POLICY, required)
-            if (required != null) remove(KEY_SNOOZE)
+            if (required != null || response.offer == null) remove(KEY_SNOOZE)
         }
     }
 
@@ -57,6 +59,10 @@ internal class UpdateSchedulePreferences(private val prefs: SharedPreferences) :
 
     override fun clearLegacyLastCheck() {
         prefs.edit { remove(KEY_LEGACY_LAST_CHECK) }
+    }
+
+    fun snooze(deadline: Long) {
+        prefs.edit { putLong(KEY_SNOOZE, deadline) }
     }
 
     override fun clearSnooze() {

@@ -103,7 +103,22 @@ internal class UpdateViewModel private constructor(
     private var installedCode = 0L
     private var downloadId: Long? = null
     private var pendingManualFeedback = false
+    private var lastLoginSessionId: String? = null
+    private var pendingLoginCheck = false
     private var readDownloadStatus: suspend (Long) -> UpdateDownload = { id -> downloadStatus(id) }
+
+    fun onSignedIn(sessionId: String) {
+        // A recreated composition can report the same session again. A restored
+        // session in a new process, like an explicit login, gets one fresh check.
+        if (lastLoginSessionId == sessionId) return
+        lastLoginSessionId = sessionId
+        if (scheduleStore.snoozeUntil > 0L) {
+            // A failed login check must not leave its normal network retry muted.
+            scheduleStore.clearSnooze()
+            pendingLoginCheck = true
+        }
+        check()
+    }
 
     fun check(manual: Boolean = false) {
         if (checkJob?.isActive == true) {
@@ -116,7 +131,7 @@ internal class UpdateViewModel private constructor(
             if (manual) mutableState.update { it.copy(visible = true) }
             // Only interrupt polling. The OS download continues while the policy is checked.
             if (current.phase != UpdatePhase.DOWNLOADING || downloadId == null) return
-            if (!manual && !isAutomaticCheckDue(scheduleStore.load(), clock()) &&
+            if (!manual && !pendingLoginCheck && !isAutomaticCheckDue(scheduleStore.load(), clock()) &&
                 current.requiredUntil?.let { it <= clock() } != true
             ) return
         }
@@ -146,18 +161,20 @@ internal class UpdateViewModel private constructor(
                         else -> old.copy(restoring = false)
                     }
                 }
-                val result: UpdateCheckResult
                 while (true) {
                     manualFeedback = consumePendingManualFeedback(manualFeedback)
-                    val attempt = withContext(Dispatchers.IO) {
-                        scheduler.check(manualFeedback || restored.expired, installedCode)
+                    // A login reminder bypasses the interval without opting into manual feedback.
+                    val checkNow = manualFeedback || restored.expired || pendingLoginCheck
+                    val result = withContext(Dispatchers.IO) {
+                        scheduler.check(checkNow, installedCode)
                     }
-                    if (attempt is UpdateCheckResult.Skipped && pendingManualFeedback) continue
-                    result = attempt
-                    break
+                    val skipped = result is UpdateCheckResult.Skipped
+                    if (skipped && (pendingManualFeedback || pendingLoginCheck)) continue
+                    manualFeedback = consumePendingManualFeedback(manualFeedback)
+                    applyCheck(result, restored, manualFeedback)
+                    // A login can also arrive while we read a restored download.
+                    if (!skipped || !pendingLoginCheck) break
                 }
-                manualFeedback = consumePendingManualFeedback(manualFeedback)
-                applyCheck(result, restored, manualFeedback)
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
@@ -169,6 +186,7 @@ internal class UpdateViewModel private constructor(
             } finally {
                 mutableState.update { it.copy(checking = false, restoring = false) }
                 pendingManualFeedback = false
+                pendingLoginCheck = false
                 checkJob = null
             }
         }
@@ -181,7 +199,7 @@ internal class UpdateViewModel private constructor(
         } else {
             restored.policy?.takeIf { it.validUntil > clock() }
         }
-        val saved = restored.download
+        val saved = restored.download?.takeIf { downloadId != null }
         // Download metadata is never an authority for the forced flag. Match the actual
         // package before reusing bytes, even for a replacement with the same version code.
         val offer = when {
@@ -204,13 +222,13 @@ internal class UpdateViewModel private constructor(
             }
             return
         }
-        val snoozeUntil = prefs.getLong("snoozeUntil", 0L)
         if (reuse) {
             val id = requireNotNull(downloadId)
             if (saved != offer) withContext(Dispatchers.IO) { saveDownload(id, offer) }
             val status = readDownloadStatus(id)
+            if (result is UpdateCheckResult.Skipped && pendingLoginCheck) return
             val show = offer.required || shouldShowRestoredDownload(
-                consumePendingManualFeedback(feedback), status, snoozeUntil, clock(),
+                consumePendingManualFeedback(feedback), status, scheduleStore.snoozeUntil, clock(),
             )
             if (!show) return
             if (status is UpdateDownload.Progress) scheduleStore.clearSnooze()
@@ -228,7 +246,7 @@ internal class UpdateViewModel private constructor(
         mutableState.value = UpdateUiState(
             phase = if (wasFailed) UpdatePhase.FAILED else UpdatePhase.AVAILABLE,
             offer = offer,
-            visible = offer.required || feedback || !isUpdateSnoozed(snoozeUntil, clock()),
+            visible = offer.required || feedback || !isUpdateSnoozed(scheduleStore.snoozeUntil, clock()),
             message = error ?: if (wasFailed) state.value.message else null,
             requiredUntil = policy?.validUntil,
         )
@@ -282,7 +300,7 @@ internal class UpdateViewModel private constructor(
         val current = state.value
         if (current.offer?.required == true) return
         if (current.phase in setOf(UpdatePhase.AVAILABLE, UpdatePhase.FAILED, UpdatePhase.READY)) {
-            prefs.edit { putLong("snoozeUntil", clock() + DAY_MS) }
+            scheduleStore.snooze(clock() + DAY_MS)
         }
         mutableState.update { it.copy(visible = false, message = null) }
     }

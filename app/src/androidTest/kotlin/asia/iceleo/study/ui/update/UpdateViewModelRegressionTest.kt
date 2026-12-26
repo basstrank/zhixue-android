@@ -55,6 +55,108 @@ class UpdateViewModelRegressionTest {
         prefs.edit().putString("download", record.toString()).commit()
     }
 
+    private suspend fun UpdateViewModel.afterCheck(action: UpdateViewModel.() -> Unit): UpdateUiState {
+        instrumentation.runOnMainSync { action() }
+        return state.first { !it.restoring && !it.checking }
+    }
+
+    @Test
+    fun laterOnlyMutesTheCurrentLoginAndDoesNotRepeatOnResumeOrRotation() = withUpdateState {
+        val optional = forced.copy(required = false)
+        val requests = AtomicInteger()
+        val model = UpdateViewModel(app, { _, _ ->
+            requests.incrementAndGet()
+            UpdateResponse(optional, 24)
+        }, { now })
+        assertTrue(model.afterCheck { onSignedIn("first") }.visible)
+        instrumentation.runOnMainSync { model.dismiss() }
+        assertFalse(model.afterCheck { check() }.visible)
+        assertFalse(model.afterCheck { onSignedIn("first") }.visible)
+        assertEquals(1, requests.get())
+        val next = model.afterCheck { onSignedIn("second") }
+        assertTrue(next.visible)
+        assertEquals(optional, next.offer)
+        assertFalse(next.blocksApp)
+        assertEquals(2, requests.get())
+        assertFalse(prefs.contains("snoozeUntil"))
+        instrumentation.runOnMainSync { model.dismiss() }
+        assertFalse(model.afterCheck { onSignedIn("second") }.visible)
+        assertEquals(2, requests.get())
+    }
+
+    @Test
+    fun restoredSignInRechecksLaterEvenDuringTheStartupCheck() = withUpdateState {
+        val first = UpdateViewModel(app, { _, _ -> UpdateResponse(forced.copy(required = false), 24) }, { now })
+        assertTrue(first.afterCheck { onSignedIn("restored") }.visible)
+        instrumentation.runOnMainSync { first.dismiss() }
+        val requests = AtomicInteger()
+        val replacement = forced.copy(code = installed + 3, required = false)
+        val restored = UpdateViewModel(app, { _, _ ->
+            requests.incrementAndGet()
+            UpdateResponse(replacement, 24)
+        }, { now + 1_000 })
+        val next = restored.afterCheck {
+            check()
+            onSignedIn("restored")
+        }
+        assertTrue(next.visible)
+        assertEquals(replacement, next.offer)
+        assertEquals(1, requests.get())
+    }
+
+    @Test
+    fun loginDoesNotAnnounceAWithdrawnUpdateOrRepeatItsCheck() = withUpdateState {
+        prefs.edit().putLong("snoozeUntil", now + 60_000).putLong("lastSuccessAt", now).commit()
+        val requests = AtomicInteger()
+        val model = UpdateViewModel(app, { _, _ ->
+            requests.incrementAndGet()
+            UpdateResponse(null, 24)
+        }, { now })
+        assertFalse(model.afterCheck { onSignedIn("next") }.hasDialog)
+        assertFalse(prefs.contains("snoozeUntil"))
+        assertFalse(model.afterCheck { onSignedIn("another") }.hasDialog)
+        assertEquals(1, requests.get())
+    }
+
+    @Test
+    fun aFailedLoginCheckStaysQuietAndResumesNormalRetries() = withUpdateState {
+        prefs.edit().putLong("snoozeUntil", now + 86_400_000).putLong("lastSuccessAt", now).commit()
+        var time = now
+        val optional = forced.copy(required = false)
+        val model = UpdateViewModel(app, { _, _ ->
+            if (time == now) throw IOException("offline")
+            UpdateResponse(optional, 24)
+        }, { time })
+        assertFalse(model.afterCheck { onSignedIn("next") }.hasDialog)
+        assertEquals(1, prefs.getInt("checkFailures", 0))
+        time += UPDATE_FIRST_RETRY_DELAY_MS
+        assertTrue(model.afterCheck { check() }.visible)
+    }
+
+    @Test
+    fun loginDuringDownloadRestoreChecksPolicyBeforeShowingTheSavedPackage() = withUpdateState {
+        saveDownload(forced.copy(required = false))
+        prefs.edit().putLong("snoozeUntil", now + 60_000).putLong("lastSuccessAt", now).commit()
+        val reading = CompletableDeferred<Unit>()
+        val status = CompletableDeferred<UpdateDownload>()
+        val requests = AtomicInteger()
+        val model = UpdateViewModel(app, { _, _ ->
+            requests.incrementAndGet()
+            UpdateResponse(null, 24)
+        }, { now }, readDownloadStatus = {
+            reading.complete(Unit)
+            status.await()
+        })
+        instrumentation.runOnMainSync { model.check() }
+        reading.await()
+        instrumentation.runOnMainSync { model.onSignedIn("next") }
+        status.complete(UpdateDownload.Complete)
+        val result = model.state.first { !it.checking && !it.restoring }
+        assertFalse(result.hasDialog)
+        assertEquals(1, requests.get())
+        assertFalse(prefs.contains("download"))
+    }
+
     @Test
     fun aSnoozedOlderDownloadCannotHideTheActiveMinimumVersion() = withUpdateState {
         saveDownload(forced.copy(code = installed + 1, required = false))

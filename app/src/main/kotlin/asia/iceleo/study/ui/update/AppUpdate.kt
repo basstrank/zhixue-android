@@ -139,7 +139,13 @@ internal fun AppUpdate(
                 TextButton(onClick = { activity.finishAndRemoveTask() }) { Text("退出应用") }
             } else {
                 TextButton(onClick = model::dismiss) {
-                    Text(if (state.phase == UpdatePhase.DOWNLOADING) "后台下载" else "稍后")
+                    Text(
+                        when (state.phase) {
+                            UpdatePhase.DOWNLOADING -> "后台下载"
+                            UpdatePhase.VERIFYING -> "后台校验"
+                            else -> "稍后"
+                        },
+                    )
                 }
             }
         },

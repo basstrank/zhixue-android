@@ -1,12 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <integer name="update_announcement_version">21</integer>
+    <integer name="update_announcement_version">22</integer>
     <string name="update_announcement_title">更新公告</string>
     <string name="update_announcement_version_label">知学 %1$s</string>
     <string name="update_announcement_confirm">知道了</string>
     <string-array name="update_announcement_notes">
-        <item>在「R 点钱包」中可选套餐在线充值，也可使用兑换码。付款前请核对收银台金额，金额不符时请勿付款。</item>
-        <item>兑换后自动显示到账结果或失败原因，小屏手机也能看清提示。</item>
-        <item>遇到必须更新的版本时，可重新检查更新，下载失败后可直接重试。</item>
+        <item>点「稍后」后，下次登录或重启应用恢复登录时会重新检查。有新版本才会提醒。</item>
+        <item>想立即更新，可在「我的」页面的「帮助」区点「检查更新」。</item>
+        <item>充值前请核对收银台金额，金额不符时请勿付款。</item>
     </string-array>
 </resources>

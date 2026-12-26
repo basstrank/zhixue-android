@@ -110,7 +110,7 @@ internal fun StudyApp(
     changeAppearance: (StudyAppearance) -> Unit,
     model: StudyViewModel = viewModel(),
     checkForUpdate: (() -> Unit)? = null,
-    onSignedIn: () -> Unit = {},
+    onSignedIn: (String) -> Unit = {},
     dashboardOverlay: @Composable () -> Unit = {},
     notificationTarget: NotificationTarget? = null,
     onNotificationHandled: () -> Unit = {},
@@ -169,7 +169,7 @@ internal fun StudyApp(
             }
         }
         is SessionState.SignedIn -> {
-            LaunchedEffect(current.session) { onSignedIn() }
+            LaunchedEffect(current.session.localId) { onSignedIn(current.session.localId) }
             LaunchedEffect(current.session, current.sessionSaved) {
                 if (!current.sessionSaved) {
                     val result = snackbar.showSnackbar(
