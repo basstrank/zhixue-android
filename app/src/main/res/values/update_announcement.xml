@@ -1,12 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <integer name="update_announcement_version">24</integer>
+    <integer name="update_announcement_version">25</integer>
     <string name="update_announcement_title">更新公告</string>
     <string name="update_announcement_version_label">知学 %1$s</string>
     <string name="update_announcement_confirm">知道了</string>
     <string-array name="update_announcement_notes">
-        <item>工作台新增「今日学习看板」。点击今日完成、剩余课程或待签到的数字可查看明细。</item>
-        <item>课程进度足够时，看板会显示预计完成时间。下拉工作台可刷新数据。</item>
-        <item>打开待签到明细，还可以按需同步智慧职教今天的签到活动。</item>
+        <item>从「我的」或「学习服务」打开「账号状态中心」，查看学习通、智慧树和智慧职教的授权状态。</item>
+        <item>学习通课程和签到分别检查。授权失效时可直接重新登录，登录成功后只复查对应服务。</item>
+        <item>网络或平台暂时不可用时，可单独重试，不必重新输入账号密码。</item>
     </string-array>
 </resources>

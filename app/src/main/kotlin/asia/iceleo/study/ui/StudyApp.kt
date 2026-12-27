@@ -75,6 +75,7 @@ import androidx.navigation.compose.rememberNavController
 import asia.iceleo.study.data.ApiProblem
 import asia.iceleo.study.data.CourseContent
 import asia.iceleo.study.data.DashboardTaskSource
+import asia.iceleo.study.data.LearningAccount
 import asia.iceleo.study.data.LearningPage
 import asia.iceleo.study.data.LearningPlatform
 import asia.iceleo.study.data.StudyNotification
@@ -95,6 +96,7 @@ private const val WALLET = "wallet"
 private const val RECHARGE = "recharge"
 private const val PLATFORM_LOGIN_ROUTE = "platform-login/{platform}"
 private const val PLATFORM_LOGIN_SHOWN = "platform-login-shown"
+private const val ACCOUNT_LOGIN_TARGET = "account-login-target"
 private const val PREVIOUS_CHAOXING_LOGIN = "chaoxing-login"
 private const val STUDY_PAGE_ROUTE = "study-page/{page}"
 private const val COURSE_DETAIL_ROUTE = "study-page/{page}/course/{course}"
@@ -274,6 +276,7 @@ internal fun SignedInApp(
     }
     val openStudyPage: (StudyPage) -> Unit = remember(nav, model) {
         { page ->
+            if (page == StudyPage.ACCOUNT_STATUS) model.checkAllLearningAccounts()
             LearningPage.forName(page.name)?.let { model.loadLearningPage(it, force = true) }
             nav.navigate("study-page/${page.name}") { launchSingleTop = true }
         }
@@ -671,8 +674,13 @@ internal fun SignedInApp(
                 val name = destination.arguments?.getString("platform")
                 val platform = LearningPlatform.entries.firstOrNull { it.name == name }
                     ?: return@composable
+                val source = remember(destination) { nav.previousBackStackEntry }
+                val account = remember(destination) {
+                    val target = source?.savedStateHandle?.get<String>(ACCOUNT_LOGIN_TARGET)
+                    LearningAccount.entries.firstOrNull { it.name == target && it.platform == platform }
+                }
                 val attendance = remember(destination) {
-                    LearningPage.forName(nav.previousBackStackEntry?.arguments?.getString("page"))?.attendance == true
+                    account?.attendance ?: (LearningPage.forName(source?.arguments?.getString("page"))?.attendance == true)
                 }
                 val session = latestState.session
                 val login = latestState.learning.loginFor(platform)
@@ -688,6 +696,7 @@ internal fun SignedInApp(
                     if ((login as? LoadState.Ready)?.value == PlatformLoginResult.Authorized &&
                         nav.currentBackStackEntry == destination
                     ) {
+                        account?.let(model::checkLearningAccount)
                         closePlatformLogin()
                         scope.launch { snackbar.showSnackbar("${platform.label}登录成功") }
                     }
@@ -782,6 +791,22 @@ internal fun SignedInApp(
                 val signedIn = latestState
                 val sessionExpired = { model.expireSession(signedIn.session) }
                 when (page) {
+                    StudyPage.ACCOUNT_STATUS -> {
+                        val checks = signedIn.learning.accountChecks
+                        // A restored navigation stack has no in-memory results after process death.
+                        LaunchedEffect(destination) {
+                            if (checks.isEmpty()) model.checkAllLearningAccounts()
+                        }
+                        AccountStatusScreen(
+                            checks = checks,
+                            refreshAll = model::checkAllLearningAccounts,
+                            refresh = model::checkLearningAccount,
+                            login = { target ->
+                                destination.savedStateHandle[ACCOUNT_LOGIN_TARGET] = target.name
+                                openPlatformLogin(target.platform)
+                            },
+                        )
+                    }
                     StudyPage.ACCOUNT, StudyPage.VAULT -> AccountSettingsScreen(
                         page = page,
                         api = model.api,

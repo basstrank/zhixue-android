@@ -387,12 +387,39 @@ class StudyApi(
         return readDashboardTaskLogs(learningRequest("$path/${taskPathSegment(taskId)}?cursor=$cursor", token), source, cursor)
     }
 
+    /** Only a protected catalog or an explicit login flag confirms access. Never use offline data. */
+    suspend fun checkLearningAccount(token: String, account: LearningAccount) {
+        val response = try {
+            learningRequest(account.path, token)
+        } catch (error: StudyApiException) {
+            if (account.platform == LearningPlatform.CHAOXING || error.problem != ApiProblem.REJECTED ||
+                error.httpStatus !in setOf(404, 405)
+            ) throw error
+            // Older servers lack the status endpoint. Confirm with an authenticated GET.
+            courses(token, account.platform)
+            return
+        }
+        val json = response as? JSONObject
+        if (json?.opt("status") == false || json?.text("status")?.lowercase() in setOf("error", "failed")) {
+            throw StudyApiException(ApiProblem.REJECTED)
+        }
+        if (account.platform == LearningPlatform.CHAOXING) {
+            readCourses(response, account.platform)
+            return
+        }
+        val payload = json?.optJSONObject("data") ?: json
+        // learningRequest already checks platform expiry and invalid Zhixue sessions separately.
+        if (payload?.optBoolean("logged_in", false) != true) {
+            throw StudyApiException(ApiProblem.INVALID_RESPONSE)
+        }
+    }
+
     suspend fun verifyLearningSession(token: String, platform: LearningPlatform) {
         val path = when (platform) {
             // Attendance checks run on the pinned sign-in node. Catalogs use the course node.
-            LearningPlatform.CHAOXING -> "/chaoxing/courses"
-            LearningPlatform.ZHIHUISHU -> "/course/zhihuishu/status"
-            LearningPlatform.ICVE -> "/icve/status"
+            LearningPlatform.CHAOXING -> LearningAccount.CHAOXING_ATTENDANCE.path
+            LearningPlatform.ZHIHUISHU -> LearningAccount.ZHIHUISHU.path
+            LearningPlatform.ICVE -> LearningAccount.ICVE.path
         }
         try {
             learningRequest(path, token)

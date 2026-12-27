@@ -1009,6 +1009,54 @@ class StudyApiTest {
         assertProblem(ApiProblem.PLATFORM_LOGIN_REQUIRED) { api.chaoxingAttendance("test-session") }
     }
 
+    @Test fun accountCenterChecksTheFourIndependentServicesWithReadOnlyRequests() = runBlocking {
+        respond(200, """{"status":"success","courses":[]}""")
+        respond(200, """{"status":true,"data":[{"courseName":"课"}]}""")
+        respond(200, """{"status":"success","data":{"logged_in":true}}""")
+        respond(200, """{"logged_in":true}""")
+        LearningAccount.entries.forEach { api.checkLearningAccount("test-session", it) }
+        listOf("/course/courses", "/chaoxing/courses", "/course/zhihuishu/status", "/icve/status")
+            .forEach { assertLearningGet("/api/v1$it") }
+        assertEquals(4, server.requestCount)
+    }
+
+    @Test fun accountCenterRequiresEvidenceAndDistinguishesExpiredSessionFromPlatformLogin() {
+        respond(200, """{"data":{"logged_in":false}}""")
+        respond(401, """{"detail":"学习通登录已失效"}""")
+        respond(401, """{"detail":{"code":"AUTH_TOKEN_EXPIRED"}}""")
+        respond(503, "{}")
+        respond(403, """{"detail":"接口当前不可访问"}""")
+        respond(200, """{"status":"success"}""")
+        respond(200, """{"status":false,"courses":[]}""")
+        respond(200, """{"logged_in":false}""")
+        fun check(problem: ApiProblem, account: LearningAccount) = assertProblem(problem) {
+            api.checkLearningAccount("test-session", account)
+        }
+        check(ApiProblem.PLATFORM_LOGIN_REQUIRED, LearningAccount.ZHIHUISHU)
+        check(ApiProblem.PLATFORM_LOGIN_REQUIRED, LearningAccount.CHAOXING_ATTENDANCE)
+        check(ApiProblem.SESSION_EXPIRED, LearningAccount.CHAOXING_COURSES)
+        check(ApiProblem.SERVER, LearningAccount.ICVE)
+        check(ApiProblem.LEARNING_ACCESS, LearningAccount.ICVE)
+        check(ApiProblem.INVALID_RESPONSE, LearningAccount.ZHIHUISHU)
+        check(ApiProblem.REJECTED, LearningAccount.CHAOXING_ATTENDANCE)
+        check(ApiProblem.PLATFORM_LOGIN_REQUIRED, LearningAccount.ICVE)
+    }
+
+    @Test fun accountCenterValidatesLegacyServerCatalogBeforeShowingAuthorized() = runBlocking {
+        respond(404, "{}")
+        respond(200, """{"courses":[]}""")
+        api.checkLearningAccount("test-session", LearningAccount.ICVE)
+        assertLearningGet("/api/v1/icve/status")
+        assertLearningGet("/api/v1/icve/courses")
+        respond(405, "{}")
+        respond(401, """{"code":"PLATFORM_TOKEN_EXPIRED"}""")
+        assertProblem(ApiProblem.PLATFORM_LOGIN_REQUIRED) {
+            api.checkLearningAccount("test-session", LearningAccount.ZHIHUISHU)
+        }
+        assertLearningGet("/api/v1/course/zhihuishu/status")
+        assertLearningGet("/api/v1/course/zhihuishu/courses/grouped")
+    }
+
     @Test
     fun checksWisdomTreeAndIcveLoginBeforeLoadingProtectedContent() {
         respond(200, """{"data":{"logged_in":false}}""")

@@ -14,6 +14,7 @@ import asia.iceleo.study.data.CourseTaskRepository
 import asia.iceleo.study.data.DashboardTask
 import asia.iceleo.study.data.DashboardTaskSource
 import asia.iceleo.study.data.DashboardTaskStatus
+import asia.iceleo.study.data.LearningAccount
 import asia.iceleo.study.data.LearningPage
 import asia.iceleo.study.data.LearningPlatform
 import asia.iceleo.study.data.OfflineCourseCache
@@ -232,6 +233,9 @@ internal class StudyViewModel @Inject constructor(
     fun redeemPoints(code: String) { wallet?.redeemPoints(code) }
     fun clearRedemptionResult() { wallet?.clearRedemptionResult() }
     suspend fun lookupOrder(number: String) = wallet?.lookupOrder(number)
+
+    fun checkLearningAccount(account: LearningAccount) { learning?.checkAccount(account) }
+    fun checkAllLearningAccounts() { LearningAccount.entries.forEach(::checkLearningAccount) }
 
     fun loadLearningPage(page: LearningPage, force: Boolean = false) {
         learning?.loadLearningPage(page, force)

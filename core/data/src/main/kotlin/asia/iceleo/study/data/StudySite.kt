@@ -20,6 +20,7 @@ enum class StudyPage(val title: String) {
     VAULT("密码夹"),
     INVITE("邀请得 R 点"),
     ACCOUNT("账号设置"),
+    ACCOUNT_STATUS("账号状态中心"),
     FEEDBACK("反馈与建议"),
     ANNOUNCEMENTS("公告原文"),
     TUTORIAL("使用教程"),

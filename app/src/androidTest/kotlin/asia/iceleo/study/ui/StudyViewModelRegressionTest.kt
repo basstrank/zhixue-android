@@ -18,6 +18,7 @@ import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performTextInput
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.ViewModelStore
 import androidx.lifecycle.ViewModelStoreOwner
@@ -109,6 +110,141 @@ class StudyViewModelRegressionTest {
     @After fun finish() {
         cache.allowClear?.complete(Unit)
         main { owner.viewModelStore.clear() }
+    }
+
+    private fun openAccountCenter(tab: String = "我的") {
+        compose.setContent { ZhixueTheme { StudyApp(StudyAppearance.SYSTEM, {}, model) } }
+        waitForAccountText("学习服务")
+        compose.onNodeWithText(tab).performClick()
+        compose.onNodeWithText("账号状态中心").performScrollTo().performClick()
+    }
+
+    private fun waitForAccountText(text: String) {
+        compose.waitUntil(10_000) { compose.onAllNodesWithText(text).fetchSemanticsNodes().isNotEmpty() }
+    }
+
+    @Test fun accountCenterRefreshesOnlyTheReauthorizedService() {
+        val reads = LearningAccount.entries.associateWith { AtomicInteger() }
+        val accepted = java.util.concurrent.ConcurrentHashMap.newKeySet<LearningAccount>()
+        val endpoints = mapOf(
+            "/course/login" to LearningAccount.CHAOXING_COURSES,
+            "/chaoxing/login" to LearningAccount.CHAOXING_ATTENDANCE,
+            "/course/zhihuishu/password-login" to LearningAccount.ZHIHUISHU,
+        )
+        start { path ->
+            val target = LearningAccount.entries.firstOrNull { it.path == path }
+            val login = endpoints[path]
+            when {
+                target != null -> {
+                    reads.getValue(target).incrementAndGet()
+                    when {
+                        target == LearningAccount.ICVE -> 200 to """{"logged_in":true}"""
+                        target !in accepted -> 401 to """{"code":"PLATFORM_TOKEN_EXPIRED"}"""
+                        target == LearningAccount.ZHIHUISHU -> 200 to """{"data":{"logged_in":true}}"""
+                        else -> 200 to """{"courses":[]}"""
+                    }
+                }
+                login != null -> {
+                    accepted.add(login)
+                    200 to """{"logged_in":true}"""
+                }
+                else -> 200 to "[]"
+            }
+        }
+        openAccountCenter()
+        waitForAccountText("已授权 1 / 4 项服务")
+        listOf(
+            "学习通签到" to LearningAccount.CHAOXING_ATTENDANCE,
+            "学习通课程" to LearningAccount.CHAOXING_COURSES,
+            "智慧树课程" to LearningAccount.ZHIHUISHU,
+        ).forEachIndexed { index, (name, account) ->
+            val label = account.platform.label
+            compose.onNodeWithContentDescription("重新登录$name").performScrollTo().performClick()
+            waitForAccountText("${label}登录")
+            compose.onNodeWithText("${label}账号").performTextInput("fixture")
+            compose.onNodeWithText("${label}密码").performTextInput("test-only")
+            compose.onNodeWithText("登录$label").performScrollTo().performClick()
+            waitForAccountText("已授权 ${index + 2} / 4 项服务")
+            compose.onNodeWithContentDescription("重新登录$name").assertDoesNotExist()
+            assertTrue(accepted.contains(account))
+            reads.forEach { (key, counter) -> assertEquals(if (key in accepted) 2 else 1, counter.get()) }
+        }
+    }
+
+    @Test fun accountCenterSupportsQrLoginRetryAndCancellation() {
+        val checks = LearningAccount.entries.associateWith { AtomicInteger() }
+        val qr = AtomicInteger()
+        val image = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jPHEAAAAASUVORK5CYII="
+        start { path ->
+            val account = LearningAccount.entries.firstOrNull { it.path == path }
+            val read = account?.let { checks.getValue(it).incrementAndGet() }
+            when (path) {
+                "/course/courses", "/chaoxing/courses" -> 200 to """{"courses":[]}"""
+                "/course/zhihuishu/status" -> if (read == 1) 503 to "{}" else 200 to """{"data":{"logged_in":true}}"""
+                "/icve/status" -> 200 to """{"logged_in":${qr.get() > 0}}"""
+                "/icve/qrcode" -> 200 to """{"scene_id":22,"qr_code":"$image"}"""
+                "/icve/qrcode/status/22" -> {
+                    qr.incrementAndGet()
+                    200 to """{"logged_in":true,"scene_status":1}"""
+                }
+                else -> 200 to "[]"
+            }
+        }
+        openAccountCenter("学习服务")
+        waitForAccountText("暂无法确认")
+        compose.onNodeWithContentDescription("重新登录智慧树课程").assertDoesNotExist()
+        compose.onNodeWithContentDescription("刷新智慧树课程").performScrollTo().performClick()
+        waitForAccountText("已授权 3 / 4 项服务")
+        val signIn = "重新登录智慧职教课程与签到"
+        compose.onNodeWithContentDescription(signIn).performScrollTo().performClick()
+        waitForAccountText("智慧职教登录")
+        compose.onNodeWithContentDescription("返回").performClick()
+        waitForAccountText("已授权 3 / 4 项服务")
+        assertEquals(1, checks.getValue(LearningAccount.ICVE).get())
+        compose.onNodeWithContentDescription(signIn).performScrollTo().performClick()
+        compose.onNodeWithText("生成二维码").performScrollTo().performClick()
+        waitForAccountText("已授权 4 / 4 项服务")
+        assertEquals(1, qr.get())
+        assertEquals(listOf(1, 1, 2, 2), checks.values.map { it.get() })
+        compose.onNodeWithText("全部刷新").performScrollTo().performClick()
+        compose.waitUntil(5_000) { checks.values.map { it.get() } == listOf(2, 2, 3, 3) }
+        waitForAccountText("已授权 4 / 4 项服务")
+    }
+
+    @Test fun accountCenterDiscardsStaleRepliesAndClearsOnSignOut() = runBlocking {
+        val blocked = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val reads = AtomicInteger()
+        val target = LearningAccount.CHAOXING_COURSES
+        start { path ->
+            when (path) {
+                target.path -> if (reads.incrementAndGet() == 1) {
+                    blocked.countDown()
+                    release.await(8, TimeUnit.SECONDS)
+                    401 to """{"code":"PLATFORM_TOKEN_EXPIRED"}"""
+                } else 200 to """{"courses":[]}"""
+                "/course/login" -> 200 to """{"logged_in":true}"""
+                "/auth/login" -> 200 to """{"access_token":"new-fixture-session"}"""
+                else -> 200 to "[]"
+            }
+        }
+        try {
+            awaitState { true }
+            main { repeat(2) { model.checkLearningAccount(target) } }
+            assertTrue(blocked.await(5, TimeUnit.SECONDS))
+            main { model.signInPlatform(platform, "fixture", "test-only") }
+            awaitState { it.learning.loginFor(platform) == LoadState.Ready(PlatformLoginResult.Authorized) }
+            main { model.checkLearningAccount(target) }
+            awaitState { it.learning.accountChecks[target] is LoadState.Ready }
+            release.countDown()
+            main { model.signOut() }
+            withTimeout(5_000) { model.state.filterIsInstance<SessionState.SignedOut>().first() }
+            main { model.signIn("other@example.com", "test-only") }
+            assertTrue(awaitState { true }.learning.accountChecks.isEmpty())
+            assertEquals(2, reads.get())
+        } finally {
+            release.countDown()
+        }
     }
 
     @Test fun todayBoardOpensThreeFilteredListsAndSyncsIcveOnDemand() {

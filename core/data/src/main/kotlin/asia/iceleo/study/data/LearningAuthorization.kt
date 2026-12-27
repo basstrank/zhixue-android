@@ -4,6 +4,14 @@ import java.util.Base64
 import kotlinx.coroutines.delay
 import org.json.JSONObject
 
+/** The two Chaoxing services can be signed in on different nodes. ICVE shares one login. */
+enum class LearningAccount(val platform: LearningPlatform, val path: String, val attendance: Boolean = false) {
+    CHAOXING_COURSES(LearningPlatform.CHAOXING, "/course/courses"),
+    CHAOXING_ATTENDANCE(LearningPlatform.CHAOXING, "/chaoxing/courses", attendance = true),
+    ZHIHUISHU(LearningPlatform.ZHIHUISHU, "/course/zhihuishu/status"),
+    ICVE(LearningPlatform.ICVE, "/icve/status"),
+}
+
 data class LearningQrSession(val id: String, val image: ByteArray)
 
 enum class LearningQrStage { WAITING, SCANNED, APPROVED, EXPIRED, FAILED }

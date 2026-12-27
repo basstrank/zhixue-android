@@ -31,6 +31,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -46,10 +47,22 @@ private val accountLinks = listOf(
     StudyPage.ACCOUNT, StudyPage.FEEDBACK, StudyPage.PRIVACY,
 )
 
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun AccountStatusHeader(title: String, openPage: (StudyPage) -> Unit) {
+    FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+        Column(Modifier.align(Alignment.CenterVertically)) { PageTitle(title) }
+        TextButton(onClick = { openPage(StudyPage.ACCOUNT_STATUS) }) {
+            Icon(Icons.Outlined.AccountCircle, contentDescription = null, modifier = Modifier.size(18.dp))
+            Text(StudyPage.ACCOUNT_STATUS.title, Modifier.padding(start = 6.dp))
+        }
+    }
+}
+
 @Composable
 fun ServicesScreen(openPage: (StudyPage) -> Unit) {
     ScrollPage {
-        PageTitle("学习服务")
+        AccountStatusHeader("学习服务", openPage)
         learningServices.forEach { (platform, links) ->
             SectionTitle(platform.label)
             Surface(shape = MaterialTheme.shapes.medium) {
@@ -79,7 +92,7 @@ fun AccountScreen(
     checkForUpdate: (() -> Unit)? = null,
 ) {
     ScrollPage {
-        PageTitle("我的")
+        AccountStatusHeader("我的", openPage)
         StudyHero {
             Row(
                 modifier = Modifier.fillMaxWidth().padding(20.dp),

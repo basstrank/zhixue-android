@@ -6,6 +6,7 @@ import asia.iceleo.study.data.AttendanceStatus
 import asia.iceleo.study.data.AttendanceTarget
 import asia.iceleo.study.data.CourseContent
 import asia.iceleo.study.data.CourseEntry
+import asia.iceleo.study.data.LearningAccount
 import asia.iceleo.study.data.LearningPage
 import asia.iceleo.study.data.LearningPlatform
 import asia.iceleo.study.data.LearningQrStage
@@ -49,6 +50,7 @@ class LearningStore(
     private var cancelled = false
     private val active get() = !cancelled && scope.isActive
     private val catalogRequests = mutableMapOf<LearningPlatform, Job>()
+    private val accountRequests = mutableMapOf<LearningAccount, Job>()
     private val invalidatedCatalogCaches = mutableSetOf<LearningPlatform>()
     private var chaoxingAttendanceRequest: Job? = null
     private var chaoxingPendingRequest: Job? = null
@@ -73,6 +75,8 @@ class LearningStore(
 
     fun cancel() {
         cancelled = true
+        accountRequests.values.forEach { it.cancel() }
+        accountRequests.clear()
         catalogRequests.values.forEach { it.cancel() }
         catalogRequests.clear()
         invalidatedCatalogCaches.clear()
@@ -99,6 +103,17 @@ class LearningStore(
         if (!active) return
         state = next
         update(next)
+    }
+
+    fun checkAccount(account: LearningAccount) {
+        if (!active || accountRequests[account]?.isActive == true) return
+        publish(state.copy(accountChecks = state.accountChecks + (account to LoadState.Loading)))
+        accountRequests[account] = scope.launch {
+            // A status probe must not evict offline courses or overwrite an attendance submission.
+            loadAuthenticated({ api.checkLearningAccount(session.accessToken, account) }) { result ->
+                state.copy(accountChecks = state.accountChecks + (account to result))
+            }
+        }
     }
 
     fun loadLearningPage(page: LearningPage, force: Boolean = false) {
@@ -433,6 +448,14 @@ class LearningStore(
     ) {
         if (!active) return
         val running = currentCoroutineContext()[Job]
+        // A response from before reauthorization must never overwrite the fresh check.
+        val account = LearningAccount.entries.first {
+            it.platform == platform && it.attendance == (platform == LearningPlatform.CHAOXING && attendance)
+        }
+        accountRequests.remove(account)?.cancel()
+        if (account in state.accountChecks) {
+            publish(state.copy(accountChecks = state.accountChecks + (account to (denied ?: LoadState.Idle))))
+        }
         // Keep the request reporting the denial alive while discarding older reads.
         if (platform == LearningPlatform.CHAOXING && attendance) {
             chaoxingAttendanceRequest?.takeUnless { it === running }?.cancel()

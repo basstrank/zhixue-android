@@ -7,6 +7,7 @@ import asia.iceleo.study.data.AttendanceStatus
 import asia.iceleo.study.data.AttendanceTarget
 import asia.iceleo.study.data.CourseContent
 import asia.iceleo.study.data.CourseEntry
+import asia.iceleo.study.data.LearningAccount
 import asia.iceleo.study.data.LearningPage
 import asia.iceleo.study.data.LearningPlatform
 
@@ -28,6 +29,7 @@ data class LearningState(
     /** Independent state of the single-account sign share round; never persisted. */
     val signShare: SignShareState = SignShareState(),
     val icveAttendance: LoadState<Map<CourseEntry, List<AttendanceEntry>>> = LoadState.Idle,
+    val accountChecks: Map<LearningAccount, LoadState<Unit>> = emptyMap(),
 ) {
     fun catalog(platform: LearningPlatform): LoadState<List<CourseEntry>> =
         catalogs[platform] ?: LoadState.Idle
