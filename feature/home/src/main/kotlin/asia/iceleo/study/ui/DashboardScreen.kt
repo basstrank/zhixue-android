@@ -15,13 +15,11 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.CheckCircle
-import androidx.compose.material.icons.outlined.Notifications
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Warning
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -57,6 +55,8 @@ private enum class TaskFilter(val label: String, private val statuses: Set<Dashb
 fun DashboardScreen(
     balance: LoadState<String>,
     taskStates: Map<DashboardTaskSource, LoadState<List<DashboardTask>>>,
+    attendance: TodayAttendance,
+    syncIcve: () -> Unit,
     refresh: () -> Unit,
     refreshTasks: () -> Unit,
     openAnnouncements: () -> Unit,
@@ -92,18 +92,11 @@ fun DashboardScreen(
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 item {
-                    Row(
-                        Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                    ) {
-                        PageTitle("工作台")
-                        IconButton(onClick = openAnnouncements) {
-                            Icon(Icons.Outlined.Notifications, contentDescription = "网站公告")
-                        }
-                    }
+                    TodayBoard(loadedTasks, taskStates, attendance, refreshTasks, syncIcve, openTask, openPage, openAnnouncements)
                 }
-                item { BalanceCard(balance, refresh, "查看钱包") { openPage(StudyPage.WALLET) } }
+                item {
+                    BalanceCard(balance, refresh, "查看钱包", { openPage(StudyPage.WALLET) }, compact = true)
+                }
                 item {
                     Row(
                         Modifier.fillMaxWidth(),

@@ -30,8 +30,26 @@ fun BalanceCard(
     refresh: () -> Unit,
     actionLabel: String,
     action: () -> Unit,
+    compact: Boolean = false,
 ) {
     StudyHero {
+        if (compact && balance is LoadState.Ready) {
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("R 点余额", style = MaterialTheme.typography.labelLarge)
+                IconButton(onClick = refresh) {
+                    Icon(Icons.Outlined.Refresh, contentDescription = "刷新余额", modifier = Modifier.size(18.dp))
+                }
+                Text(balance.value, Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
+                TextButton(onClick = action, colors = ButtonDefaults.textButtonColors(contentColor = Color.White)) {
+                    Text(actionLabel)
+                    Icon(Icons.AutoMirrored.Outlined.ArrowForward, contentDescription = null, modifier = Modifier.size(18.dp))
+                }
+            }
+            return@StudyHero
+        }
         Column(
             Modifier.fillMaxWidth().animateContentSize().padding(start = 20.dp, end = 14.dp, top = 6.dp, bottom = 16.dp),
         ) {

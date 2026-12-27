@@ -1,12 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <integer name="update_announcement_version">23</integer>
+    <integer name="update_announcement_version">24</integer>
     <string name="update_announcement_title">更新公告</string>
     <string name="update_announcement_version_label">知学 %1$s</string>
     <string name="update_announcement_confirm">知道了</string>
     <string-array name="update_announcement_notes">
-        <item>更新提示点了「稍后」？打开右上角的消息中心，仍可查看新版说明并检查更新。</item>
-        <item>消息中心新增任务失败、平台登录失效、R 点余额不足和反馈回复提醒。点击消息即可处理。</item>
-        <item>充值前请核对收银台金额，金额不符时请勿付款。</item>
+        <item>工作台新增「今日学习看板」。点击今日完成、剩余课程或待签到的数字可查看明细。</item>
+        <item>课程进度足够时，看板会显示预计完成时间。下拉工作台可刷新数据。</item>
+        <item>打开待签到明细，还可以按需同步智慧职教今天的签到活动。</item>
     </string-array>
 </resources>

@@ -61,6 +61,7 @@ internal class StudyViewModel @Inject constructor(
     private var learning: LearningStore? = null
     private var announcementsRequest: Job? = null
     private var dashboardRequest: Job? = null
+    private var lastAttendanceCheck: Long? = null
     private var courseStopRequest: Job? = null
     private var notificationsRequest: Job? = null
     private var feedbackRequest: Job? = null
@@ -281,6 +282,20 @@ internal class StudyViewModel @Inject constructor(
     /** True while the activity still has an in-flight or unconfirmed submission. */
     fun blocksAttendance(target: AttendanceTarget): Boolean =
         signedIn?.learning?.blocksAttendance(target) == true
+
+    fun refreshToday(force: Boolean = false) {
+        val current = signedIn ?: return
+        loadDashboardTasks()
+        val now = SystemClock.elapsedRealtime()
+        if (!force && current.learning.chaoxingPendingAttendance != LoadState.Idle &&
+            lastAttendanceCheck?.let { now - it < 60_000L } == true
+        ) return
+        lastAttendanceCheck = now
+        loadChaoxingPendingAttendance(force = true)
+        loadChaoxingChatAttendance()
+    }
+
+    fun syncIcveAttendance() { learning?.loadIcveTodayAttendance() }
 
     fun loadDashboardTasks() {
         val current = mutableState.value as? SessionState.SignedIn ?: return
@@ -597,6 +612,7 @@ internal class StudyViewModel @Inject constructor(
         learning = null
         announcementsRequest?.cancel()
         dashboardRequest?.cancel()
+        lastAttendanceCheck = null
         notificationsRequest?.cancel()
         feedbackRequest?.cancel()
         feedbackRequest = null

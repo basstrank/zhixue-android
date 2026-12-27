@@ -46,6 +46,12 @@ data class DashboardTask(
     val videoProgress: DashboardVideoProgress? = null,
     /** 平台课程 id，用于把已完成的任务对应回本地课程名。 */
     val courseId: String? = null,
+    val startedAt: String? = null,
+    // Never count a creation timestamp as evidence of completion.
+    val completedAt: String? = updatedAt,
+    val estimatedSeconds: Long? = null,
+    val remainingCourses: Int = 1,
+    val currentCourse: String? = null,
 ) {
     val updatedTime: Instant?
         get() = updatedAt?.let(::serverInstant)
@@ -104,6 +110,16 @@ internal fun readDashboardTasks(payload: Any, source: DashboardTaskSource): List
         val item = items.optJSONObject(index) ?: throw StudyApiException(ApiProblem.INVALID_RESPONSE)
         val progress = item.optJSONObject("progress")
         val message = item.text("message") ?: progress?.text("message")
+        val updated = item.text("updated_at", "updatedAt")
+        val finished = item.text("completed_at", "completedAt", "finished_at", "finishedAt")
+        val started = item.text("started_at", "startedAt", "start_time")
+        val created = item.text("created_at", "createdAt")
+        val courseIds = item.optJSONArray("course_ids")
+        val batch = when (source) {
+            DashboardTaskSource.ICVE -> progress?.remaining("completed_courses", "total_courses")
+            DashboardTaskSource.CHAOXING -> progress?.remaining("completed", "total")
+            else -> null
+        }
         DashboardTask(
             source = source,
             id = item.text("task_id", "taskId", "id"),
@@ -121,17 +137,30 @@ internal fun readDashboardTasks(payload: Any, source: DashboardTaskSource): List
                     message?.contains("当前节点没有该任务的执行线程") == true
                 ) DashboardTaskStatus.AWAITING_CONFIRMATION else DashboardTaskStatus.UNKNOWN
             },
-            updatedAt = item.text("updated_at", "updatedAt", "started_at", "startedAt", "created_at", "createdAt"),
+            updatedAt = updated ?: finished ?: started ?: created,
             progress = taskProgress(item, source),
             statusMessage = message?.let(::taskDisplayText),
             currentItem = (item.text("current_video", "currentTask")
                 ?: progress?.text("current_video", "currentTask", "current_chapter", "current_course"))?.let(::taskDisplayText),
             videoProgress = if (source == DashboardTaskSource.CHAOXING) progress?.readVideoProgress() else null,
-            courseId = item.text("course_id", "courseId") ?: progress?.text("course_id", "courseId"),
+            courseId = item.text("course_id", "courseId") ?: progress?.text("course_id", "courseId")
+                ?: courseIds?.takeIf { it.length() == 1 }?.optString(0)?.takeIf { it.isNotBlank() && it != "null" },
+            startedAt = started ?: created?.takeIf { source == DashboardTaskSource.ZHIHUISHU },
+            completedAt = finished ?: updated,
+            estimatedSeconds = (progress?.text("estimated_time", "estimatedTime")
+                ?: item.text("estimated_time", "estimatedTime"))?.removeSuffix("s")?.toLongOrNull(),
+            remainingCourses = batch ?: courseIds?.length()?.takeIf { it > 0 } ?: 1,
+            currentCourse = progress?.text("current_course")?.let(::taskDisplayText),
         )
     }
     val seen = mutableSetOf<String>()
     return tasks.sortedByDescending(DashboardTask::updatedTime).filter { it.id == null || seen.add(it.id) }
+}
+
+private fun JSONObject.remaining(doneField: String, totalField: String): Int? {
+    val done = text(doneField)?.toIntOrNull() ?: return null
+    val total = text(totalField)?.toIntOrNull() ?: return null
+    return if (total > 0 && done in 0..total) total - done else null
 }
 
 private fun JSONObject.readVideoProgress(): DashboardVideoProgress? {
@@ -146,6 +175,10 @@ private fun taskDisplayText(message: String): String =
     if (sensitiveTaskLog.containsMatchIn(message)) "此条日志包含敏感信息，已隐藏。" else message.take(600)
 
 fun serverInstant(raw: String): Instant? {
+    // 智慧树的运行中任务使用带小数的 Unix 秒。
+    if (decimalEpoch.matches(raw)) {
+        return Instant.ofEpochMilli(raw.toBigDecimal().movePointRight(3).toLong())
+    }
     raw.toLongOrNull()?.let { value ->
         return when {
             value <= 0L -> null
@@ -159,6 +192,8 @@ fun serverInstant(raw: String): Instant? {
         null
     }
 }
+
+private val decimalEpoch = Regex("""[1-9]\d{8,10}\.\d{1,9}""")
 
 private fun taskProgress(item: JSONObject, source: DashboardTaskSource): String? {
     val progress = item.optJSONObject("progress")

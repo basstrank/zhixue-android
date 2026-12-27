@@ -263,7 +263,10 @@ internal fun readChaoxingPendingAttendance(payload: Any): List<AttendanceEntry> 
     }
 
 internal fun readChaoxingChatAttendance(payload: Any): List<AttendanceEntry> =
-    payload.learningArray("tasks").objects().map { activity ->
+    payload.learningArray("tasks").objects().mapNotNull { activity ->
+        if (activity.text("status")?.lowercase() in setOf("signed", "completed", "closed", "expired", "ended")) {
+            return@mapNotNull null
+        }
         val chatId = activity.text("chatId", "chat_id")
         val activeId = activity.text("activeId", "active_id", "aid")
         val type = ChaoxingSignType.entries.firstOrNull { it.wire == activity.text("type")?.lowercase() }
@@ -271,7 +274,8 @@ internal fun readChaoxingChatAttendance(payload: Any): List<AttendanceEntry> =
             (type == ChaoxingSignType.NORMAL || type == ChaoxingSignType.LOCATION)
         ) AttendanceTarget.Chaoxing(null, null, type, ChaoxingChatActivity(chatId, activeId)) else null
         AttendanceEntry(
-            activity.text("name", "title") ?: "群聊签到", null, AttendanceStatus.NOT_SIGNED, type?.label, target,
+            activity.text("name", "title") ?: "群聊签到", activity.text("deadline"),
+            AttendanceStatus.NOT_SIGNED, type?.label, target,
             activityKey = activeId,
         )
     }

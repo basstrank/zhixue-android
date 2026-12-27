@@ -27,6 +27,7 @@ data class LearningState(
     val pendingAttendance: Map<AttendanceKey, AttendanceSubmission> = emptyMap(),
     /** Independent state of the single-account sign share round; never persisted. */
     val signShare: SignShareState = SignShareState(),
+    val icveAttendance: LoadState<Map<CourseEntry, List<AttendanceEntry>>> = LoadState.Idle,
 ) {
     fun catalog(platform: LearningPlatform): LoadState<List<CourseEntry>> =
         catalogs[platform] ?: LoadState.Idle

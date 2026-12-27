@@ -9,6 +9,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.hasAnyAncestor
+import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.isDialog
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
@@ -31,6 +34,8 @@ import asia.iceleo.study.ui.update.restoreUpdatePrefs
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.net.HttpURLConnection
+import java.time.LocalDate
+import java.time.ZoneId
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
@@ -106,11 +111,86 @@ class StudyViewModelRegressionTest {
         main { owner.viewModelStore.clear() }
     }
 
+    @Test fun todayBoardOpensThreeFilteredListsAndSyncsIcveOnDemand() {
+        val today = LocalDate.now()
+        val midnight = today.atStartOfDay(ZoneId.systemDefault()).toInstant()
+        val icveReads = AtomicInteger()
+        start { path ->
+            when (path) {
+                "/course/tasks" -> 200 to """[
+                    {"id":"1","course_name":"线性代数","status":"completed","updated_at":"$midnight"},
+                    {"id":"2","course_name":"昨天的任务","status":"completed","updated_at":"${midnight.minusSeconds(1)}"},
+                    {"id":"3","course_name":"英语听力","status":"running","course_id":"en"},
+                    {"id":"4","course_name":"英语听力","status":"running","course_id":"en"}]"""
+                "/chaoxing/task-list", "/course/zhihuishu/tasks", "/icve/tasks" -> 200 to "[]"
+                "/chaoxing/tasks" -> 200 to """{"data":[{"courseName":"课堂点名","activeId":"1","type":"normal","courseId":"a"}]}"""
+                "/chaoxing/chat-activities" -> 200 to """{"data":[{"activeId":"2","name":"实验班点名","chatId":"5","type":"normal"}]}"""
+                "/icve/status" -> 200 to """{"logged_in":true}"""
+                "/icve/courses" -> 200 to """{"courses":[{"courseName":"高等数学","courseId":"7","courseInfoId":"8","classId":"9"}]}"""
+                "/icve/signs" -> {
+                    icveReads.incrementAndGet()
+                    200 to """{"signs":[{"signId":"42","myStatus":0,"teachTitle":"早课","teachDate":"$today"}]}"""
+                }
+                else -> 404 to "{}"
+            }
+        }
+        compose.setContent { ZhixueTheme { StudyApp(StudyAppearance.SYSTEM, {}, model) } }
+        fun metric(label: String, value: String) = hasText(label) and hasText(value)
+        fun detail(text: String) = compose.onNode(hasText(text) and hasAnyAncestor(isDialog()))
+        compose.waitUntil(10_000) {
+            compose.onAllNodes(metric("待签到", "2")).fetchSemanticsNodes().isNotEmpty() &&
+                compose.onAllNodes(metric("今日完成", "1")).fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onNodeWithText("今日学习看板").assertIsDisplayed()
+        compose.onNodeWithText("暂无法估算").assertIsDisplayed()
+        compose.onNode(metric("今日完成", "1")).performClick()
+        compose.onNodeWithText("今日完成的任务").assertIsDisplayed()
+        detail("线性代数").assertIsDisplayed()
+        detail("昨天的任务").assertDoesNotExist()
+        compose.onNodeWithText("关闭").performClick()
+        compose.onNode(metric("剩余课程", "1")).performClick()
+        compose.onNodeWithText("剩余课程明细").assertIsDisplayed()
+        detail("英语听力").assertIsDisplayed()
+        compose.onNodeWithText("关闭").performClick()
+        compose.onNode(metric("待签到", "2")).performClick()
+        compose.onNodeWithText("课堂点名").assertIsDisplayed()
+        compose.onNodeWithText("实验班点名").assertIsDisplayed()
+        assertEquals(0, icveReads.get())
+        compose.onNodeWithText("同步智慧职教今日签到").performScrollTo().performClick()
+        compose.waitUntil(5_000) { compose.onAllNodesWithText("早课").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithText("早课").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText("关闭").performClick()
+        compose.onNode(metric("待签到", "3")).assertIsDisplayed()
+        assertEquals(1, icveReads.get())
+    }
+
+    @Test fun todayBoardShowsUnavailableInsteadOfZeroAndRecoversOnRefresh() {
+        val offline = java.util.concurrent.atomic.AtomicBoolean(true)
+        start { path ->
+            when (path) {
+                "/course/tasks", "/chaoxing/tasks" -> if (offline.get()) 503 to "{}" else 200 to "[]"
+                else -> 200 to "[]"
+            }
+        }
+        compose.setContent { ZhixueTheme { StudyApp(StudyAppearance.SYSTEM, {}, model) } }
+        compose.waitUntil(10_000) { compose.onAllNodesWithText("今日学习看板").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNode(hasText("剩余课程") and hasText("—")).performClick()
+        compose.waitUntil(5_000) {
+            compose.onAllNodesWithText("尚未获取学习通课程的数据。").fetchSemanticsNodes().isNotEmpty()
+        }
+        offline.set(false)
+        compose.onNodeWithText("刷新看板").performClick()
+        compose.waitUntil(5_000) { compose.onAllNodesWithText("暂无剩余课程").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithText("关闭").performClick()
+        compose.onNode(hasText("剩余课程") and hasText("0")).assertIsDisplayed()
+    }
+
     @Test fun postponedVersionRemainsInMessagesAfterMarkAllAndRechecksWhenOpened() {
         start { path ->
             when (path) {
                 "/course/tasks", "/chaoxing/task-list", "/course/zhihuishu/tasks", "/icve/tasks" -> 200 to "[]"
                 "/feedback" -> 200 to """{"items":[]}"""
+                "/chaoxing/tasks", "/chaoxing/chat-activities" -> 200 to """{"data":[]}"""
                 else -> error(path)
             }
         }
@@ -239,6 +319,7 @@ class StudyViewModelRegressionTest {
         start { path ->
             when (path) {
                 "/auth/login" -> 200 to """{"access_token":"next-session"}"""
+                "/chaoxing/tasks", "/chaoxing/chat-activities" -> 200 to """{"data":[]}"""
                 "/points/ledger", "/points/orders" -> 200 to """{"items":[]}"""
                 "/course/tasks", "/chaoxing/task-list", "/course/zhihuishu/tasks", "/icve/tasks" -> 200 to "[]"
                 else -> error(path)
@@ -289,6 +370,7 @@ class StudyViewModelRegressionTest {
                 "/course/chapters/81_104_207" -> 200 to """{"chapters":[]}"""
                 "/course/login" -> 200 to """{"logged_in":true}"""
                 "/course/start" -> createTask()
+                "/chaoxing/tasks", "/chaoxing/chat-activities" -> 200 to """{"data":[]}"""
                 "/points/ledger", "/points/orders" -> 200 to """{"items":[]}"""
                 "/course/tasks", "/chaoxing/task-list", "/course/zhihuishu/tasks", "/icve/tasks" -> 200 to "[]"
                 else -> error(path)

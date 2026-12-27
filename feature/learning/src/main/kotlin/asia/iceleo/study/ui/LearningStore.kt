@@ -53,6 +53,7 @@ class LearningStore(
     private var chaoxingAttendanceRequest: Job? = null
     private var chaoxingPendingRequest: Job? = null
     private var chaoxingChatRequest: Job? = null
+    private var icveAttendanceRequest: Job? = null
     private var attendanceSubmissionRequest: Job? = null
     private var courseRequest: Job? = null
     private val platformLoginLock = Mutex()
@@ -78,6 +79,7 @@ class LearningStore(
         chaoxingAttendanceRequest?.cancel()
         chaoxingPendingRequest?.cancel()
         chaoxingChatRequest?.cancel()
+        icveAttendanceRequest?.cancel()
         attendanceSubmissionRequest?.cancel()
         courseRequest?.cancel()
         platformLoginRequest?.cancel()
@@ -220,6 +222,27 @@ class LearningStore(
                         chat = true,
                     )
             }
+        }
+    }
+
+    /** ICVE has no combined feed. Only query each class when the user asks for this sync. */
+    fun loadIcveTodayAttendance() {
+        if (!active || icveAttendanceRequest?.isActive == true) return
+        val platform = LearningPlatform.ICVE
+        publish(state.copy(icveAttendance = LoadState.Loading))
+        icveAttendanceRequest = scope.launch {
+            loadAuthenticated({
+                val token = session.accessToken
+                api.verifyLearningSession(token, platform)
+                api.courses(token, platform).distinctBy { it.icveCourse }.filter { course ->
+                    val id = course.icveCourse
+                    id != null && id.courseInfoId.isNotBlank() && id.classId.isNotBlank()
+                }.associateWith { course ->
+                    ensureActive()
+                    api.icveAttendance(token, requireNotNull(course.icveCourse))
+                        .filter { it.status == AttendanceStatus.NOT_SIGNED && it.target != null }
+                }
+            }, platform) { result -> state.copy(icveAttendance = result) }
         }
     }
 
@@ -395,7 +418,11 @@ class LearningStore(
                 platform = page.platform,
             ) { result ->
                 val entries = ((result as? LoadState.Ready)?.value as? CourseContent.Attendance)?.entries
-                state.copy(detail = loading.copy(content = result))
+                val synced = (state.icveAttendance as? LoadState.Ready)?.value
+                val updated = if (entries != null && synced != null) {
+                    LoadState.Ready(synced.mapValues { (item, old) -> if (item.detailKey == key) entries else old })
+                } else state.icveAttendance
+                state.copy(detail = loading.copy(content = result), icveAttendance = updated)
                     .reconcileAttendance(entries, page, key)
             }
         }
@@ -421,10 +448,14 @@ class LearningStore(
             return
         }
         catalogRequests[platform]?.takeUnless { it === running }?.cancel()
+        if (platform == LearningPlatform.ICVE) {
+            icveAttendanceRequest?.takeUnless { it === running }?.cancel()
+        }
         val detail = state.detail
         if (detail?.page?.platform == platform) courseRequest?.takeUnless { it === running }?.cancel()
         invalidatedCatalogCaches.add(platform)
         val reset = state.copy(
+            icveAttendance = if (platform == LearningPlatform.ICVE) denied ?: LoadState.Idle else state.icveAttendance,
             catalogs = if (denied == null) state.catalogs - platform else state.catalogs + (platform to denied),
             cachedCatalogs = state.cachedCatalogs - platform,
             attendanceSubmission = state.attendanceSubmission?.takeUnless {

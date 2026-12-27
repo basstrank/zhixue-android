@@ -471,13 +471,20 @@ internal fun SignedInApp(
             },
         ) {
             composable(MainTab.DASHBOARD.route) {
-                LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { model.loadDashboardTasks() }
+                LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { model.refreshToday() }
+                val learning = latestState.learning
                 DashboardScreen(
                     balance = latestState.balance,
                     taskStates = latestState.dashboardTasks,
+                    attendance = TodayAttendance(
+                        learning.chaoxingPendingAttendance,
+                        learning.chaoxingChatAttendance,
+                        learning.icveAttendance,
+                    ),
+                    syncIcve = model::syncIcveAttendance,
                     refreshing = latestState.dashboardRefreshing,
                     refresh = { model.refreshBalance() },
-                    refreshTasks = model::loadDashboardTasks,
+                    refreshTasks = { model.refreshToday(force = true) },
                     openAnnouncements = { nav.navigate(ANNOUNCEMENTS) { launchSingleTop = true } },
                     openPage = openPage,
                     openTask = { task ->
