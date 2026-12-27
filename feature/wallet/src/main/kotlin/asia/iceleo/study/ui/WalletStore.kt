@@ -1,6 +1,8 @@
 package asia.iceleo.study.ui
 
 import asia.iceleo.study.data.ApiProblem
+import asia.iceleo.study.data.CoursePricing
+import asia.iceleo.study.data.LearningPlatform
 import asia.iceleo.study.data.PaymentMethod
 import asia.iceleo.study.data.PointsEntry
 import asia.iceleo.study.data.RechargeCheckout
@@ -10,6 +12,7 @@ import asia.iceleo.study.data.StudyApi
 import asia.iceleo.study.data.StudyApiException
 import asia.iceleo.study.data.StudySession
 import asia.iceleo.study.data.canPayOnline
+import asia.iceleo.study.data.coursePricing
 import asia.iceleo.study.data.createRecharge
 import asia.iceleo.study.data.paymentMethods
 import java.math.BigDecimal
@@ -23,6 +26,7 @@ import kotlinx.coroutines.launch
 
 data class WalletState(
     val balance: LoadState<String> = LoadState.Loading,
+    val coursePricing: LoadState<CoursePricing> = LoadState.Idle,
     val wallet: WalletHistory = WalletHistory(),
     val recharge: RechargeState = RechargeState(),
 )
@@ -57,6 +61,7 @@ class WalletStore(
     private var state = WalletState()
     private var cancelled = false
     private var balanceRequest: Job? = null
+    private var pricingRequest: Job? = null
     private var ledgerRequest: Job? = null
     private var ordersRequest: Job? = null
     private var orderLookup: Job? = null
@@ -67,6 +72,13 @@ class WalletStore(
 
     fun refreshBalance(force: Boolean = false) {
         balanceRequest = load(balanceRequest, force, api::balance) { copy(balance = it) }
+    }
+
+    fun refreshCourseEstimate(platform: LearningPlatform) {
+        refreshBalance(force = true)
+        pricingRequest = load(pricingRequest, force = true, request = { api.coursePricing(it, platform) }) {
+            copy(coursePricing = it)
+        }
     }
 
     fun refreshWallet() {
@@ -145,6 +157,7 @@ class WalletStore(
     fun cancel() {
         cancelled = true
         balanceRequest?.cancel()
+        pricingRequest?.cancel()
         ledgerRequest?.cancel()
         ordersRequest?.cancel()
         orderLookup?.cancel()

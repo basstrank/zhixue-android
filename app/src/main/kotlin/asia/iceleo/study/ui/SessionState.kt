@@ -1,6 +1,7 @@
 package asia.iceleo.study.ui
 
 import asia.iceleo.study.data.Announcement
+import asia.iceleo.study.data.CoursePricing
 import asia.iceleo.study.data.DashboardTask
 import asia.iceleo.study.data.DashboardTaskSource
 import asia.iceleo.study.data.LearningPage
@@ -20,6 +21,7 @@ internal sealed interface SessionState {
         val email: String,
         val session: StudySession,
         val balance: LoadState<String> = LoadState.Loading,
+        val coursePricing: LoadState<CoursePricing> = LoadState.Idle,
         val announcements: LoadState<List<Announcement>> = LoadState.Idle,
         val wallet: WalletHistory = WalletHistory(),
         val learning: LearningState = LearningState(),

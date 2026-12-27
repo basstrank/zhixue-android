@@ -1,12 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <integer name="update_announcement_version">27</integer>
+    <integer name="update_announcement_version">28</integer>
     <string name="update_announcement_title">更新公告</string>
     <string name="update_announcement_version_label">知学 %1$s</string>
     <string name="update_announcement_confirm">知道了</string>
     <string-array name="update_announcement_notes">
-        <item>新增异常任务处理。在任务详情查看失败原因和日志，平台登录失效时可直接重新授权。</item>
-        <item>返回课程重试前会先核对任务记录。重新授权和查看记录都不会自动创建任务。</item>
-        <item>提交结果不明确时，先查找同一课程的记录，确认后即可找回已有任务。</item>
+        <item>新增 R 点消费预估。开始学习任务前，可在课程详情查看当前余额、预计消耗和预计剩余。</item>
+        <item>调整学习范围后立即重新估算。预计余额不足时显示还差多少 R 点，可直接打开钱包。</item>
+        <item>支持学习通、智慧树和智慧职教。预估仅供参考，实际扣点以钱包记录为准。</item>
     </string-array>
 </resources>

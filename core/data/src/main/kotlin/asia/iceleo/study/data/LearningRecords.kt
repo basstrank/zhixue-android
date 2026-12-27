@@ -59,6 +59,8 @@ data class LessonEntry(
     val finished: Boolean? = null,
     val format: String? = null,
     val taskChapterId: String? = null,
+    val jobCount: Int? = null,
+    val videoId: String? = null,
 )
 
 data class CourseTaskChapter(val id: String, val title: String)
@@ -169,6 +171,7 @@ internal fun readLessons(payload: Any, platform: LearningPlatform): List<LessonE
                     else -> null
                 },
                 taskChapterId = chapter.chapterId(platform, "id"),
+                jobCount = chapter.text("jobCount", "job_count")?.toIntOrNull()?.takeIf { it >= 0 },
             )
         }
         LearningPlatform.ZHIHUISHU -> {
@@ -189,6 +192,8 @@ internal fun readLessons(payload: Any, platform: LearningPlatform): List<LessonE
                                 video.text("videoName", "name", "title") ?: "未命名视频",
                                 section = title,
                                 taskChapterId = chapterId,
+                                finished = video.videoFinished(),
+                                videoId = video.text("id", "video_id", "videoId"),
                             )
                         }
                     }
@@ -218,12 +223,19 @@ private fun JSONObject.chapterId(platform: LearningPlatform, vararg fields: Stri
         } else null
     }
 
+private fun JSONObject.videoFinished(): Boolean? = when {
+    text("status") == "completed" || text("watch_state", "watchState") == "1" -> true
+    text("watch_state", "watchState") == "0" || text("status") in setOf("pending", "playing", "failed") -> false
+    else -> null
+}
+
 internal fun readZhihuishuVideos(payload: Any): List<LessonEntry> =
     payload.learningArray("videos").objects().map { video ->
         LessonEntry(
             title = video.text("title", "videoName", "name") ?: "未命名视频",
             section = video.text("chapter_title", "chapterName") ?: "未命名章节",
-            finished = video.text("status")?.let { it == "completed" },
+            finished = video.videoFinished(),
+            videoId = video.text("id", "video_id", "videoId"),
             taskChapterId = video.chapterId(LearningPlatform.ZHIHUISHU, "chapter_id", "chapterId"),
         )
     }

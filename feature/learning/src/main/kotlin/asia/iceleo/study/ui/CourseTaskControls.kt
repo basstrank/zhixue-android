@@ -21,6 +21,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -37,9 +38,11 @@ import androidx.compose.ui.unit.dp
 import androidx.core.content.edit
 import asia.iceleo.study.data.ApiProblem
 import asia.iceleo.study.data.CourseContent
+import asia.iceleo.study.data.CoursePricing
 import asia.iceleo.study.data.CourseTaskOptions
 import asia.iceleo.study.data.CourseTaskRange
 import asia.iceleo.study.data.LearningPlatform
+import java.math.BigDecimal
 
 @Composable
 fun CourseTaskControls(
@@ -55,6 +58,10 @@ fun CourseTaskControls(
     confirmedTaskId: String? = null,
     lessons: CourseContent.Lessons? = null,
     active: Boolean = false,
+    balance: LoadState<String> = LoadState.Idle,
+    pricing: LoadState<CoursePricing> = LoadState.Idle,
+    icveType: String? = null,
+    refreshEstimate: () -> Unit = {},
 ) {
     val context = LocalContext.current
     val preferences = remember(context, platform) {
@@ -144,6 +151,12 @@ fun CourseTaskControls(
                 Switch(checked = emailNotify, enabled = !busy, onCheckedChange = null)
             }
             Text(scopeSummary, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            if (lessons != null) {
+                EstimateCard(
+                    platform, lessons, range, icveType, balance, pricing, refreshEstimate,
+                    openWallet.takeUnless { failed?.problem == ApiProblem.INSUFFICIENT_POINTS },
+                )
+            }
             Button(
                 enabled = enabled && validRange && !busy && !unconfirmed && !active,
                 modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
@@ -188,3 +201,78 @@ fun CourseTaskControls(
         }
     }
 }
+
+@Composable
+private fun EstimateCard(
+    platform: LearningPlatform,
+    lessons: CourseContent.Lessons,
+    range: CourseTaskRange,
+    icveType: String?,
+    balance: LoadState<String>,
+    pricing: LoadState<CoursePricing>,
+    refresh: () -> Unit,
+    openWallet: (() -> Unit)?,
+) {
+    val prices = (pricing as? LoadState.Ready)?.value?.takeIf { it.platform == platform }
+    val estimate = remember(prices, lessons, range, icveType) { prices?.estimate(lessons, range, icveType) }
+    val funds = (balance as? LoadState.Ready)?.value?.toBigDecimalOrNull()
+    val remaining = if (funds != null && estimate != null) funds - estimate.cost else null
+    val short = remaining != null && remaining.signum() < 0
+    val refreshing = balance == LoadState.Loading || pricing == LoadState.Loading
+
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = MaterialTheme.shapes.medium,
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+    ) {
+        Column(Modifier.padding(horizontal = 12.dp).padding(bottom = 12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("R 点消费预估", Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
+                TextButton(onClick = refresh, enabled = !refreshing) { Text(if (refreshing) "刷新中…" else "刷新预估") }
+            }
+            Text(
+                when {
+                    funds != null -> "当前余额 ${funds.pointsLabel()}"
+                    balance == LoadState.Loading -> "正在查询余额…"
+                    else -> "暂无法获取余额"
+                },
+                style = MaterialTheme.typography.bodyMedium,
+            )
+            when {
+                !lessons.allowsRange(range) -> Text("请重新选择有效的学习范围")
+                pricing == LoadState.Loading -> Text("正在查询计费规则…")
+                prices == null -> Text("暂无法获取计费规则")
+                estimate == null -> Text("课程信息不完整，暂无法估算")
+                else -> {
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text("预计消耗 ${estimate.cost.pointsLabel()}", style = MaterialTheme.typography.titleSmall)
+                        if (remaining != null) {
+                            Text(
+                                if (short) "还差 ${remaining.abs().pointsLabel()}" else "预计剩余 ${remaining.pointsLabel()}",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = if (short) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
+                            )
+                        }
+                    }
+                    val basis = when (platform) {
+                        LearningPlatform.CHAOXING -> "按 ${estimate.units} 个章节的任务点数分档估算"
+                        LearningPlatform.ZHIHUISHU -> "按 ${estimate.units} 个视频估算"
+                        LearningPlatform.ICVE -> "按 ${estimate.units} 个课件估算"
+                    }
+                    val note = if (estimate.assumedUnfinished) "，未知进度按未完成计算" else ""
+                    Text(
+                        "$basis$note。实际扣点以钱包记录为准。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    if (short && openWallet != null) {
+                        Text("余额可能不足，可缩小学习范围或充值。", style = MaterialTheme.typography.bodyMedium)
+                        OutlinedButton(onClick = openWallet, modifier = Modifier.fillMaxWidth()) { Text("打开 R 点钱包") }
+                    }
+                }
+            }
+        }
+    }
+}
+
+private fun BigDecimal.pointsLabel() = "${stripTrailingZeros().toPlainString()} R 点"

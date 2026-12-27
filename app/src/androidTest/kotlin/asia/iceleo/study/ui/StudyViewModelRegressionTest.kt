@@ -80,14 +80,18 @@ class StudyViewModelRegressionTest {
     }
     private lateinit var model: StudyViewModel
 
-    private fun start(withDeadlines: Boolean = false, respond: (String) -> Pair<Int, String>) {
+    private fun start(
+        withDeadlines: Boolean = false,
+        balance: () -> String = { "70" },
+        respond: (String) -> Pair<Int, String>,
+    ) {
         val store = object : StudySessionStore {
             override suspend fun load() = SavedStudySession("fixture@example.com", session)
             override suspend fun save(value: SavedStudySession) = true
             override suspend fun clear() = true
         }
         val api = StudyApi(networkAvailable = { false }, openConnection = { url ->
-            val (status, body) = if (url.path.endsWith("/points/balance")) 200 to """{"balance":"70"}"""
+            val (status, body) = if (url.path.endsWith("/points/balance")) 200 to """{"balance":"${balance()}"}"""
                 else respond(url.path.removePrefix("/api/v1"))
             object : HttpURLConnection(url) {
                 override fun getResponseCode() = status
@@ -567,12 +571,16 @@ class StudyViewModelRegressionTest {
 
     private fun openChaoxingCourse(
         records: () -> Pair<Int, String> = { 200 to "[]" },
+        balance: () -> String = { "70" },
+        chapters: String = "[]",
+        pricing: () -> Pair<Int, String> = { 200 to """{"price_tiers":[{"max_jobs":null,"price":"2"}]}""" },
         createTask: () -> Pair<Int, String>,
     ) {
-        start { path ->
+        start(balance = balance) { path ->
             when (path) {
                 "/course/courses" -> 200 to """{"courses":[{"id":"81_104_207","name":"测试课程"}]}"""
-                "/course/chapters/81_104_207" -> 200 to """{"chapters":[]}"""
+                "/course/chapters/81_104_207" -> 200 to """{"chapters":$chapters}"""
+                "/points/config" -> pricing()
                 "/course/login" -> 200 to """{"logged_in":true}"""
                 "/course/start" -> createTask()
                 "/course/tasks" -> records()
@@ -587,6 +595,96 @@ class StudyViewModelRegressionTest {
         compose.onNodeWithText("学习服务").performClick()
         compose.onAllNodesWithText("课程与章节")[0].performClick()
         compose.onNodeWithText("测试课程").performClick()
+    }
+
+    @Test fun estimateRecalculatesRangeAndShortfallWithoutSubmitting() {
+        val starts = AtomicInteger()
+        val reads = AtomicInteger()
+        openChaoxingCourse(
+            balance = { "10.00" },
+            chapters = (1..4).joinToString(",", "[", "]") {
+                """{"title":"第${it}节","id":"c$it","jobCount":"6","has_finished":false}"""
+            },
+            pricing = {
+                reads.incrementAndGet()
+                200 to """{"price_tiers":[{"max_jobs":5,"price":"2"},{"max_jobs":null,"price":"3"}]}"""
+            },
+        ) { starts.incrementAndGet(); 500 to "{}" }
+        waitForAccountText("预计消耗 12 R 点")
+        compose.onNodeWithText("当前余额 10 R 点").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText("还差 2 R 点").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText("打开 R 点钱包").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText("到哪里结束").performScrollTo().performClick()
+        compose.onNodeWithText("2 · 第2节").performClick()
+        compose.onNodeWithText("预计消耗 6 R 点").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText("预计剩余 4 R 点").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText("还差 2 R 点").assertDoesNotExist()
+        compose.onNodeWithText("重置").performScrollTo().performClick()
+        compose.onNodeWithText("还差 2 R 点").performScrollTo().assertIsDisplayed()
+        assertEquals(1, reads.get())
+        compose.onNodeWithText("打开 R 点钱包").performScrollTo().performClick()
+        waitForAccountText("充值与兑换")
+        assertEquals(0, starts.get())
+    }
+
+    @Test fun estimateRecoversFromUnavailablePricingAndRefreshesBalance() {
+        val attempts = AtomicInteger()
+        val funds = AtomicInteger(10)
+        openChaoxingCourse(
+            balance = { funds.get().toString() },
+            chapters = """[{"title":"绪论","id":"c1","jobCount":1,"has_finished":false}]""",
+            pricing = {
+                if (attempts.incrementAndGet() == 1) 503 to "{}"
+                else 200 to """{"price_tiers":[{"max_jobs":null,"price":"2.25"}]}"""
+            },
+        ) { error("Unexpected course creation") }
+        waitForAccountText("暂无法获取计费规则")
+        compose.onNodeWithText("当前余额 10 R 点").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText("开始学习任务").performScrollTo().assertIsEnabled()
+        funds.set(20)
+        compose.onNodeWithText("刷新预估").performScrollTo().performClick()
+        waitForAccountText("预计剩余 17.75 R 点")
+        compose.onNodeWithText("当前余额 20 R 点").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText("预计消耗 2.25 R 点").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText("暂无法获取计费规则").assertDoesNotExist()
+    }
+
+    @Test fun estimatesSwitchFromZhihuishuVideosToIcveCellsWithoutReusingPrices() {
+        start(balance = { "4" }) { path ->
+            when (path) {
+                "/points/config" -> 200 to """{"price_tiers":[{"max_jobs":null,"price":"2"}],"icve_chapter_price":"1.25"}"""
+                "/course/zhihuishu/courses/grouped" -> 200 to """{"courses":[{"id":"z","name":"基础力学"}]}"""
+                "/course/zhihuishu/courses/z" -> 200 to """{"data":{}}"""
+                "/course/zhihuishu/videos/z" -> 200 to """{"videos":[
+                    {"chapter_id":"a","id":"1","status":"completed"},
+                    {"chapter_id":"a","id":"2","status":"pending"},
+                    {"chapter_id":"a","id":"3","status":"pending"}
+                ]}"""
+                "/icve/courses" -> 200 to """{"courses":[{"courseId":"i","courseInfoId":"b","classId":"c","name":"电路实验"}]}"""
+                "/icve/chapters" -> 200 to """{"leaves":[
+                    {"id":"1","_speed":100,"fileType":"PDF"},
+                    {"id":"2","_speed":25,"fileType":"img"},
+                    {"id":"3","_speed":0,"fileType":"考试"}
+                ]}"""
+                else -> 200 to "[]"
+            }
+        }
+        compose.setContent { ZhixueTheme { StudyApp(StudyAppearance.SYSTEM, {}, model) } }
+        waitForAccountText("学习服务")
+        compose.onNodeWithText("学习服务").performClick()
+        compose.onAllNodesWithText("课程与章节")[1].performScrollTo().performClick()
+        waitForAccountText("基础力学")
+        compose.onNodeWithText("基础力学").performClick()
+        waitForAccountText("预计消耗 4 R 点")
+        compose.onNodeWithText("预计剩余 0 R 点").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText("打开 R 点钱包").assertDoesNotExist()
+        repeat(2) { compose.onNodeWithContentDescription("返回").performClick() }
+        compose.onAllNodesWithText("课程与章节")[2].performScrollTo().performClick()
+        waitForAccountText("电路实验")
+        compose.onNodeWithText("电路实验").performClick()
+        waitForAccountText("预计消耗 1.25 R 点")
+        compose.onNodeWithText("预计剩余 2.75 R 点").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText("预计消耗 4 R 点").assertDoesNotExist()
     }
 
     @Test fun reviewBlocksCachedDismissalAndCanRecoverAnExistingTask() {

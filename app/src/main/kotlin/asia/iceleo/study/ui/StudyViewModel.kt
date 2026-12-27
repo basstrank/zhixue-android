@@ -97,7 +97,10 @@ internal class StudyViewModel @Inject constructor(
         deadlines?.activate(session.localId)
         wallet = WalletStore(viewModelScope, api, session, ::expireSession) { next ->
             if (isActiveSession(session)) updateSignedIn {
-                it.copy(balance = next.balance, wallet = next.wallet, recharge = next.recharge)
+                it.copy(
+                    balance = next.balance, coursePricing = next.coursePricing,
+                    wallet = next.wallet, recharge = next.recharge,
+                )
             }
         }
         learning = LearningStore(
@@ -235,6 +238,7 @@ internal class StudyViewModel @Inject constructor(
     suspend fun vaultItems(session: StudySession) = AccountSettingsApi(api, session.accessToken).vaultItems()
 
     fun refreshBalance(force: Boolean = false) { wallet?.refreshBalance(force) }
+    fun refreshCourseEstimate(platform: LearningPlatform) { wallet?.refreshCourseEstimate(platform) }
     fun refreshWallet() { wallet?.refreshWallet() }
     fun refreshWalletLedger() { wallet?.refreshWalletLedger() }
     fun refreshWalletOrders() { wallet?.refreshWalletOrders() }

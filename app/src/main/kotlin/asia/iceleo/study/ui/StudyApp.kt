@@ -815,7 +815,11 @@ internal fun SignedInApp(
                         model.loadCourses(page.platform, force = true)
                     }
                 } else {
-                    LaunchedEffect(page, key) { model.loadCourseDetail(page, key) }
+                    val refresh = {
+                        model.loadCourseDetail(page, key)
+                        if (!page.attendance) model.refreshCourseEstimate(page.platform)
+                    }
+                    LaunchedEffect(page, key) { refresh() }
                     val content = learning.detail
                         ?.takeIf { it.page == page && it.courseKey == key }?.content ?: LoadState.Idle
                     val source = page.courseTaskSource()
@@ -832,6 +836,10 @@ internal fun SignedInApp(
                                 platform = page.platform,
                                 courseId = key,
                                 lessons = (content as? LoadState.Ready)?.value as? CourseContent.Lessons,
+                                balance = latestState.balance,
+                                pricing = latestState.coursePricing,
+                                icveType = course.icveCourse?.type,
+                                refreshEstimate = { model.refreshCourseEstimate(page.platform) },
                                 enabled = !courseId.isNullOrBlank() && content is LoadState.Ready &&
                                     learning.cachedCatalogs[page.platform] == null,
                                 receipt = latestState.courseTaskReceipts[taskKey] ?: LoadState.Idle,
@@ -847,7 +855,6 @@ internal fun SignedInApp(
                             )
                         }
                     } else null
-                    val refresh = { model.loadCourseDetail(page, key) }
                     if (page == LearningPage.ICVE_ATTENDANCE) {
                         val submission = learning.attendanceSubmission?.takeIf { it.page == page && it.courseKey == key }
                         AttendancePrompt(submit = { target, username, password, proof ->

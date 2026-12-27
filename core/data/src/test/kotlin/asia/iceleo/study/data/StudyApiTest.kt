@@ -20,6 +20,21 @@ class StudyApiTest {
     private lateinit var api: StudyApi
 
     @Test
+    fun courseEstimateReadsPricesOnlyAndRejectsExpiredOrIncompleteRules() = runBlocking {
+        respond(200, """{"tiers":[{"price":"99"}],"chapter_prices":[
+            {"min_jobs":1,"max_jobs":5,"price":"2"},{"min_jobs":6,"max_jobs":null,"price":"3"}
+        ]}""")
+        val prices = api.coursePricing("test-session", LearningPlatform.CHAOXING)
+        assertLearningGet("/api/v1/points/config")
+        val chapters = CourseContent.Lessons(listOf(LessonEntry("一", jobCount = 6)))
+        assertEquals("3", prices.estimate(chapters, CourseTaskRange())?.cost?.toPlainString())
+        respond(200, """{"tiers":[{"price":"99"}]}""")
+        assertProblem(ApiProblem.INVALID_RESPONSE) { api.coursePricing("test-session", LearningPlatform.ICVE) }
+        respond(401, "{}")
+        assertProblem(ApiProblem.SESSION_EXPIRED) { api.coursePricing("test-session", LearningPlatform.ZHIHUISHU) }
+    }
+
+    @Test
     fun chaoxingStartExplainsTheActualPointsShortfallWithoutEchoingTheResponse() {
         respond(402, """{"detail":"r点余额不足（当前 1.60，至少需要 2）。请先充值后再开始刷课。"}""")
         val error = assertThrows(StudyApiException::class.java) {
