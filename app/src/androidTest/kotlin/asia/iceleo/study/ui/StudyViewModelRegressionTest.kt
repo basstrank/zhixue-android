@@ -27,6 +27,9 @@ import androidx.lifecycle.viewmodel.viewModelFactory
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import asia.iceleo.study.data.*
+import asia.iceleo.study.notify.CourseSchedule
+import asia.iceleo.study.notify.DeadlineCenter
+import asia.iceleo.study.notify.DeadlineSender
 import asia.iceleo.study.data.update.UpdateOffer
 import asia.iceleo.study.data.update.UpdateResponse
 import asia.iceleo.study.ui.update.AppUpdate
@@ -77,7 +80,7 @@ class StudyViewModelRegressionTest {
     }
     private lateinit var model: StudyViewModel
 
-    private fun start(respond: (String) -> Pair<Int, String>) {
+    private fun start(withDeadlines: Boolean = false, respond: (String) -> Pair<Int, String>) {
         val store = object : StudySessionStore {
             override suspend fun load() = SavedStudySession("fixture@example.com", session)
             override suspend fun save(value: SavedStudySession) = true
@@ -97,7 +100,15 @@ class StudyViewModelRegressionTest {
             }
         })
         main {
-            val factory = viewModelFactory { initializer { StudyViewModel(store, api, cache) } }
+            val deadlineCenter = if (withDeadlines) {
+                val prefs = compose.activity.getSharedPreferences("deadline-ui-fixture", 0)
+                DeadlineCenter(prefs, api, object : DeadlineSender {
+                    override fun post(owner: String, schedule: CourseSchedule) = false
+                    override fun cancel(id: String) = Unit
+                    override fun clear() = Unit
+                })
+            } else null
+            val factory = viewModelFactory { initializer { StudyViewModel(store, api, cache, deadlines = deadlineCenter) } }
             model = ViewModelProvider(owner, factory)[StudyViewModel::class.java]
         }
     }
@@ -110,6 +121,61 @@ class StudyViewModelRegressionTest {
     @After fun finish() {
         cache.allowClear?.complete(Unit)
         main { owner.viewModelStore.clear() }
+    }
+
+    @Test fun deadlineInInboxOpensTheMatchingCourseAndStopsWhenCompleted() {
+        val day = LocalDate.now(courseZone).plusDays(3)
+        start(withDeadlines = true) { path ->
+            when (path) {
+                "/course/courses" -> 200 to """{"courses":[{"id":"42","name":"工程制图","deadline":"$day"}]}"""
+                "/course/chapters/42" -> 200 to """{"chapters":[{"title":"投影","has_finished":false}]}"""
+                "/course/zhihuishu/courses/grouped", "/icve/courses" -> 200 to """{"courses":[]}"""
+                else -> 200 to "[]"
+            }
+        }
+        compose.setContent { ZhixueTheme { StudyApp(StudyAppearance.SYSTEM, {}, model) } }
+        waitForAccountText("学习服务")
+        compose.onNodeWithContentDescription("消息中心").performClick()
+        compose.onNodeWithText("课程截止").performScrollTo().performClick()
+        waitForAccountText("学习通 · 工程制图")
+        compose.onNodeWithText("截止日期 $day · 剩余 3 天").assertIsDisplayed()
+        compose.onNodeWithText("查看课程").performClick()
+        waitForAccountText("工程制图")
+        compose.onNodeWithText("截止日期 $day · 剩余 3 天").assertIsDisplayed()
+        compose.onNodeWithText("本机标为已完成").performClick()
+        compose.onNodeWithText("截止日期 $day · 已完成").assertIsDisplayed()
+        compose.onNodeWithContentDescription("返回").performClick()
+        compose.onNodeWithText("学习通 · 工程制图").assertDoesNotExist()
+        assertTrue(model.deadlineBook.value.reminders.isEmpty())
+    }
+
+    @Test fun deadlineListRefreshUsesNewDateAndFinishedLessonsStopReminders() {
+        val first = LocalDate.now(courseZone).plusDays(7)
+        val revised = first.minusDays(6)
+        var date = first
+        start(withDeadlines = true) { path ->
+            when (path) {
+                "/course/courses" -> 200 to """{"courses":[{"id":"42","name":"制图基础","end_date":"$date"}]}"""
+                "/course/chapters/42" -> 200 to """{"chapters":[{"title":"投影","has_finished":true}]}"""
+                "/course/zhihuishu/courses/grouped", "/icve/courses" -> 200 to """{"courses":[]}"""
+                else -> 200 to "[]"
+            }
+        }
+        compose.setContent { ZhixueTheme { StudyApp(StudyAppearance.SYSTEM, {}, model) } }
+        waitForAccountText("学习服务")
+        compose.onNodeWithText("学习服务").performClick()
+        compose.onAllNodesWithText("课程与章节")[0].performClick()
+        waitForAccountText("截止日期 $first · 剩余 7 天")
+        date = revised
+        main { model.loadCourses(platform, force = true) }
+        waitForAccountText("截止日期 $revised · 剩余 1 天")
+        assertEquals(revised, model.deadlineBook.value.reminders.single().date)
+        compose.onNodeWithText("制图基础").performClick()
+        waitForAccountText("截止日期 $revised · 已完成")
+        assertTrue(model.deadlineBook.value.reminders.isEmpty())
+        main { model.signOut() }
+        waitForAccountText("登录知学")
+        assertTrue(model.deadlineBook.value.courses.isEmpty())
     }
 
     private fun openAccountCenter(tab: String = "我的") {

@@ -195,6 +195,8 @@ private fun CourseEntry.toJson(): JSONObject = JSONObject()
     .put("group", group)
     .put("className", className)
     .put("teacher", teacher)
+    .put("deadline", deadline?.toString())
+    .put("completed", completed)
     .put("icveCourse", icveCourse?.let { course ->
         JSONObject()
             .put("courseId", course.courseId)
@@ -209,6 +211,8 @@ private fun JSONObject.readCourse(): CourseEntry = CourseEntry(
     group = opt("group") as? String,
     className = opt("className") as? String,
     teacher = opt("teacher") as? String,
+    deadline = courseDeadline(),
+    completed = opt("completed") as? Boolean,
     icveCourse = optJSONObject("icveCourse")?.let { course ->
         IcveCourse(
             course.getString("courseId"), course.getString("courseInfoId"),

@@ -16,6 +16,8 @@ import asia.iceleo.study.database.RoomReceiptStore
 import asia.iceleo.study.database.StudyDatabase
 import asia.iceleo.study.database.StudyDatabaseMigrations
 import asia.iceleo.study.notify.NotificationCenter
+import asia.iceleo.study.notify.DeadlineCenter
+import asia.iceleo.study.notify.DeadlineNotifier
 import asia.iceleo.study.notify.NotificationSyncScheduler
 import asia.iceleo.study.notify.SystemNotifier
 import dagger.Module
@@ -73,6 +75,12 @@ internal object StudyModule {
     @Provides
     @Singleton
     fun systemNotifier(@ApplicationContext context: Context) = SystemNotifier(context)
+
+    @Provides
+    @Singleton
+    fun deadlines(@ApplicationContext context: Context, api: StudyApi) = DeadlineCenter(
+        context.getSharedPreferences("course_deadlines", Context.MODE_PRIVATE), api, DeadlineNotifier(context),
+    )
 
     @Provides
     @Singleton

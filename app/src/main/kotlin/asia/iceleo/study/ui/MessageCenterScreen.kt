@@ -57,10 +57,17 @@ internal fun MessageCenterScreen(
     onMarkAllRead: () -> Unit,
     onRefresh: () -> Unit,
     onRequestPermission: () -> Unit,
+    schedules: List<InboxMessage> = emptyList(),
+    deadlineWarning: String? = null,
 ) {
     var filter by rememberSaveable { mutableStateOf(InboxCategory.ALL) }
     val all = filter == InboxCategory.ALL
-    val visible = if (all) messages else messages.filter { it.target.category == filter }
+    val deadlines = filter == InboxCategory.DEADLINE
+    val visible = when {
+        all -> messages
+        deadlines -> schedules
+        else -> messages.filter { it.target.category == filter }
+    }
     val tasks = all || filter == InboxCategory.TASK
     val feedback = all || filter == InboxCategory.FEEDBACK
     val unread = messages.count(reads::unread)
@@ -106,6 +113,9 @@ internal fun MessageCenterScreen(
                     }
                 }
             }
+            if (deadlines && deadlineWarning != null) item {
+                MessageNotice(deadlineWarning, action = "重试", onAction = onRefresh)
+            }
             items(visible, key = { it.key }) { message ->
                 MessageCard(
                     title = message.title, body = message.body, unread = reads.unread(message),
@@ -114,6 +124,7 @@ internal fun MessageCenterScreen(
             }
             if (visible.isEmpty()) {
                 when {
+                    deadlines -> item { MessageNotice(message = "暂无待截止课程。平台未提供日期时，可在课程详情中设置。") }
                     filter == InboxCategory.UPDATE && checkForUpdate != null ->
                         item { MessageNotice("暂无版本更新提醒", action = "检查更新", onAction = checkForUpdate) }
                     loading -> item { LoadingMessage("正在读取消息") }
@@ -121,10 +132,10 @@ internal fun MessageCenterScreen(
                         item { MessageNotice(message = "暂无消息") }
                 }
             }
-            if (tasks && (state.needsPermission || !state.systemNotificationsEnabled)) {
+            if ((tasks || deadlines) && (state.needsPermission || !state.systemNotificationsEnabled)) {
                 item {
                     MessageNotice(
-                        message = "开启系统通知后，可在后台接收课程完成提醒。",
+                        message = "开启系统通知后，可在后台接收课程完成和截止提醒。",
                         action = "开启通知",
                         onAction = onRequestPermission,
                     )

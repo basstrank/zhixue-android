@@ -23,7 +23,8 @@ class OfflineCourseCacheTest {
     fun reloadsEachPlatformWithItsCourseMetadataAndOrdering() = runBlocking {
         val catalogs = mapOf(
             LearningPlatform.CHAOXING to listOf(
-                CourseEntry("计算机基础", "12_34_5", "本学期", "一班", "陈老师"),
+                CourseEntry("计算机基础", "12_34_5", "本学期", "一班", "陈老师",
+                    deadline = java.time.LocalDate.of(2028, 3, 1), completed = false),
                 CourseEntry("课程简介", null),
             ),
             LearningPlatform.ZHIHUISHU to listOf(CourseEntry("大学英语", "course-id", "春季学期")),

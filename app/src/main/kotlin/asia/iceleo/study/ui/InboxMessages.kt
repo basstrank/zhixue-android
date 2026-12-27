@@ -10,17 +10,20 @@ import asia.iceleo.study.data.DashboardTaskSource
 import asia.iceleo.study.data.DashboardTaskStatus
 import asia.iceleo.study.data.FeedbackRecord
 import asia.iceleo.study.data.LearningPage
+import asia.iceleo.study.data.LearningPlatform
 import asia.iceleo.study.data.StudyNotification
 import asia.iceleo.study.data.StudyPage
 import asia.iceleo.study.data.serverInstant
 import asia.iceleo.study.ui.update.UpdateReminder
 
 internal enum class InboxCategory(val label: String) {
-    ALL("全部"), UPDATE("版本更新"), TASK("任务"), FEEDBACK("反馈"), ACCOUNT("账号与钱包"),
+    ALL("全部"), UPDATE("版本更新"), DEADLINE("课程截止"), TASK("任务"), FEEDBACK("反馈"), ACCOUNT("账号与钱包"),
 }
 
 internal sealed class InboxTarget(val category: InboxCategory, val action: String) {
     data object Update : InboxTarget(InboxCategory.UPDATE, "检查更新")
+    data class Deadline(val platform: LearningPlatform, val detail: String) :
+        InboxTarget(InboxCategory.DEADLINE, "查看课程")
     data class Completed(val item: StudyNotification) : InboxTarget(InboxCategory.TASK, "查看任务")
     data class Task(val source: DashboardTaskSource, val id: String) : InboxTarget(InboxCategory.TASK, "查看任务")
     data class Login(val page: StudyPage) : InboxTarget(InboxCategory.ACCOUNT, "重新登录")
@@ -102,10 +105,11 @@ internal class InboxReadState(private val prefs: SharedPreferences, private val 
     )
 
     fun unread(message: InboxMessage) =
-        (message.target as? InboxTarget.Completed)?.item?.unread ?: (message.key !in keys)
+        (message.target as? InboxTarget.Completed)?.item?.unread ?:
+            (!message.key.startsWith("schedule:") && message.key !in keys)
 
     fun markRead(messages: List<InboxMessage>) {
-        val local = messages.filterNot { it.target is InboxTarget.Completed }.map { it.key }
+        val local = messages.filterNot { it.target is InboxTarget.Completed || it.key.startsWith("schedule:") }.map { it.key }
         save(keys.toList().takeLast(1000).toSet() + local)
     }
 

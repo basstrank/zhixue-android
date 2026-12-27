@@ -12,6 +12,7 @@ import androidx.core.view.WindowCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import asia.iceleo.study.notify.NotificationTarget
+import asia.iceleo.study.notify.DEADLINE_OWNER
 import asia.iceleo.study.ui.AppearanceViewModel
 import asia.iceleo.study.ui.LocalStudyDarkTheme
 import asia.iceleo.study.ui.StudyApp
@@ -26,6 +27,7 @@ import dagger.hilt.android.AndroidEntryPoint
 class MainActivity : ComponentActivity() {
     /** 点击系统通知后要跳转到的刷课任务。 */
     private val notificationTarget = mutableStateOf<NotificationTarget?>(null)
+    private val deadlineOwner = mutableStateOf<String?>(null)
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
@@ -36,6 +38,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         if (savedInstanceState == null || savedInstanceState.getBoolean(OPEN_NOTIFICATION)) {
             notificationTarget.value = NotificationTarget.from(intent)
+            deadlineOwner.value = intent.getStringExtra(DEADLINE_OWNER)
         }
         enableEdgeToEdge()
         setContent {
@@ -62,7 +65,11 @@ class MainActivity : ComponentActivity() {
                             if (!updateState.hasDialog) InstalledUpdateAnnouncement()
                         },
                         notificationTarget = notificationTarget.value,
-                        onNotificationHandled = { notificationTarget.value = null },
+                        deadlineOwner = deadlineOwner.value,
+                        onNotificationHandled = {
+                            notificationTarget.value = null
+                            deadlineOwner.value = null
+                        },
                     )
                 }
             }
@@ -70,7 +77,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
-        outState.putBoolean(OPEN_NOTIFICATION, notificationTarget.value != null)
+        outState.putBoolean(OPEN_NOTIFICATION, notificationTarget.value != null || deadlineOwner.value != null)
         super.onSaveInstanceState(outState)
     }
 
@@ -78,6 +85,7 @@ class MainActivity : ComponentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         notificationTarget.value = NotificationTarget.from(intent)
+        deadlineOwner.value = intent.getStringExtra(DEADLINE_OWNER)
     }
 
     private companion object {

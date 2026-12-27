@@ -76,6 +76,9 @@ import asia.iceleo.study.data.ApiProblem
 import asia.iceleo.study.data.CourseContent
 import asia.iceleo.study.data.DashboardTaskSource
 import asia.iceleo.study.data.LearningAccount
+import asia.iceleo.study.data.deadlineLabel
+import asia.iceleo.study.data.courseZone
+import asia.iceleo.study.notify.DeadlineBook
 import asia.iceleo.study.data.LearningPage
 import asia.iceleo.study.data.LearningPlatform
 import asia.iceleo.study.data.StudyNotification
@@ -119,6 +122,7 @@ internal fun StudyApp(
     notificationTarget: NotificationTarget? = null,
     onNotificationHandled: () -> Unit = {},
     updateReminder: UpdateReminder? = null,
+    deadlineOwner: String? = null,
 ) {
     val state by model.state.collectAsStateWithLifecycle()
     val snackbar = remember { SnackbarHostState() }
@@ -198,7 +202,7 @@ internal fun StudyApp(
             }
             SignedInApp(
                 current, model, snackbar, appearance, changeAppearance, checkForUpdate, dashboardOverlay,
-                notificationTarget, onNotificationHandled, updateReminder,
+                notificationTarget, onNotificationHandled, updateReminder, deadlineOwner,
             )
         }
     }
@@ -217,19 +221,22 @@ internal fun SignedInApp(
     notificationTarget: NotificationTarget? = null,
     onNotificationHandled: () -> Unit = {},
     updateReminder: UpdateReminder? = null,
+    deadlineOwner: String? = null,
 ) {
     val nav = rememberNavController()
     val ordersTab = rememberSaveable(state.session.localId) { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
     val notifications by model.notifications.collectAsStateWithLifecycle()
+    val book by model.deadlineBook.collectAsStateWithLifecycle()
+    val deadlines = book.takeIf { it.owner == state.session.localId } ?: DeadlineBook()
     val reads = remember(state.session.localId) {
         InboxReadState(context.getSharedPreferences("inbox_reads", Context.MODE_PRIVATE), state.session.localId)
     }
     val messages by rememberUpdatedState(
         remember(state.dashboardTasks, state.learning, state.balance, state.courseTaskReceipts,
-            notifications.replies, notifications.items, updateReminder) {
-            state.inboxMessages(updateReminder, notifications.replies, notifications.items)
+            notifications.replies, notifications.items, updateReminder, deadlines) {
+            deadlines.messages() + state.inboxMessages(updateReminder, notifications.replies, notifications.items)
         },
     )
     LaunchedEffect(reads, state.learning, state.balance, state.courseTaskReceipts) { reads.clearResolved(state) }
@@ -254,6 +261,29 @@ internal fun SignedInApp(
     val entry by nav.currentBackStackEntryAsState()
     val activeEntry = entry
     val current = activeEntry?.destination?.route ?: MainTab.DASHBOARD.route
+    LaunchedEffect(deadlineOwner, state.session) {
+        if (deadlineOwner == null) return@LaunchedEffect
+        if (deadlineOwner == state.session.localId) nav.navigate(MESSAGES) { launchSingleTop = true }
+        onNotificationHandled()
+    }
+    LaunchedEffect(lifecycleOwner, deadlines.reminders, deadlines.unavailable, state.session) {
+        val center = model.deadlines ?: return@LaunchedEffect
+        if (deadlines.reminders.isEmpty()) return@LaunchedEffect
+        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            val fresh = center.deliver(state.session.localId, background = false) {
+                lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+            }
+            if (fresh.isNotEmpty() && nav.currentDestination?.route != MESSAGES) {
+                val text = if (fresh.size == 1) {
+                    val row = fresh.first()
+                    "《${row.course.title}》还有 ${row.days} 天截止"
+                } else "${fresh.size} 门课程即将截止"
+                if (snackbar.showSnackbar(text, actionLabel = "查看", duration = SnackbarDuration.Long) ==
+                    SnackbarResult.ActionPerformed
+                ) nav.navigate(MESSAGES) { launchSingleTop = true }
+            }
+        }
+    }
     val currentPageName = activeEntry?.arguments?.getString("page")
     val currentStudyPage = StudyPage.entries.firstOrNull { it.name == currentPageName }
     val currentLearningPage = LearningPage.forName(currentPageName)
@@ -549,6 +579,10 @@ internal fun SignedInApp(
                 }
                 MessageCenterScreen(
                     state = notifications,
+                    schedules = deadlines.messages(upcomingOnly = true),
+                    deadlineWarning = deadlines.unavailable.takeIf { it.isNotEmpty() }?.let { platforms ->
+                        platforms.joinToString("、") { it.label } + "的课程未能同步，请检查网络或平台授权。"
+                    },
                     messages = messages,
                     reads = reads,
                     onMessage = { message ->
@@ -557,6 +591,13 @@ internal fun SignedInApp(
                             is InboxTarget.Completed -> openNotification(target.item)
                             InboxTarget.Update -> checkForUpdate?.invoke()
                             InboxTarget.Wallet -> openPage(StudyPage.WALLET)
+                            is InboxTarget.Deadline -> {
+                                val page = LearningPage.entries.first { it.platform == target.platform && !it.attendance }
+                                model.loadCourses(page.platform, force = true)
+                                nav.navigate("study-page/${page.page.name}/course/${Uri.encode(target.detail)}") {
+                                    launchSingleTop = true
+                                }
+                            }
                             is InboxTarget.Task -> openTask(target.source, target.id)
                             is InboxTarget.Login -> openPage(target.page)
                             is InboxTarget.Feedback -> nav.navigate("messages/feedback/${Uri.encode(target.id)}") {
@@ -731,6 +772,11 @@ internal fun SignedInApp(
                         {
                             val courseId = if (page.platform == LearningPlatform.ICVE) course.icveCourse?.courseId else key
                             val taskKey = CourseTaskKey(page, key)
+                            deadlines.courses[page.platform]?.get(key)?.let { row ->
+                                CourseDeadlineEditor(row) { date, marked ->
+                                    model.deadlines?.edit(state.session.localId, page.platform, key, date, marked)
+                                }
+                            }
                             CourseTaskControls(
                                 platform = page.platform,
                                 courseId = key,
@@ -943,8 +989,17 @@ private fun LearningDestination(
             ),
         )
     } else {
+        val book by model.deadlineBook.collectAsStateWithLifecycle()
         CoursesScreen(
             courses = state.catalog(page.platform),
+            deadlineLabel = { course ->
+                val row = book.courses[page.platform]?.get(course.detailKey)
+                when {
+                    page.attendance -> null
+                    row != null -> row.label
+                    else -> course.deadline?.deadlineLabel(java.time.LocalDate.now(courseZone), course.completed == true)
+                }
+            },
             chooseForAttendance = page.attendance,
             refresh = refresh,
             openCourse = openCourse,

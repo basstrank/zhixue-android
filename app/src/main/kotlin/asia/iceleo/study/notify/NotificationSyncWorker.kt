@@ -23,6 +23,7 @@ import kotlinx.coroutines.CancellationException
 @InstallIn(SingletonComponent::class)
 internal interface NotificationWorkerDependencies {
     fun center(): NotificationCenter
+    fun deadlines(): DeadlineCenter
     fun sessions(): StudySessionStore
 }
 
@@ -44,6 +45,14 @@ class NotificationSyncWorker(
         return try {
             val saved = dependencies.sessions().load() ?: return Result.success()
             val owner = saved.session.localId
+            val deadlines = dependencies.deadlines()
+            if (deadlines.resumeBackground(owner)) {
+                deadlines.sync(saved.session, background = true)
+                deadlines.rollover(owner)
+                if (dependencies.sessions().load()?.session?.localId == owner) {
+                    deadlines.deliver(owner, background = true) { !isForeground() }
+                }
+            }
             val center = dependencies.center()
             val pending = center.sync(saved.session, owner)
             center.notifyInBackground(owner, pending, saved.session.localId) {

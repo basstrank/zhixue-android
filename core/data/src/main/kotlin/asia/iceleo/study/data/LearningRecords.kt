@@ -1,6 +1,7 @@
 package asia.iceleo.study.data
 
 import java.net.URLEncoder
+import java.time.LocalDate
 import org.json.JSONArray
 import org.json.JSONObject
 import kotlin.math.roundToInt
@@ -47,6 +48,8 @@ data class CourseEntry(
     val className: String? = null,
     val teacher: String? = null,
     val icveCourse: IcveCourse? = null,
+    val deadline: LocalDate? = null,
+    val completed: Boolean? = null,
 )
 
 data class LessonEntry(
@@ -199,7 +202,7 @@ internal fun readLessons(payload: Any, platform: LearningPlatform): List<LessonE
                 LessonEntry(
                     title = leaf.text("name", "title") ?: "未命名课件",
                     progress = leaf.text("_speed")?.toDoubleOrNull()
-                        ?.takeIf { it in 0.0..100.0 }?.roundToInt(),
+                        ?.takeIf { it in 0.0..100.0 }?.let { if (it < 100) it.roundToInt().coerceAtMost(99) else 100 },
                     format = leaf.text("fileType"),
                     taskChapterId = leaf.chapterId(platform, "id"),
                 )
@@ -335,6 +338,8 @@ private fun JSONObject.toCourse(platform: LearningPlatform, group: String? = nul
         className = text("className", "clazzName"),
         teacher = text("presidingTeacher", "teacherName"),
         icveCourse = icve,
+        deadline = courseDeadline(),
+        completed = courseCompleted(),
     )
 }
 

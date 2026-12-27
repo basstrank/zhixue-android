@@ -66,6 +66,7 @@ fun CoursesScreen(
     openCourse: (String) -> Unit,
     cachedAtMillis: Long? = null,
     openTasks: (() -> Unit)? = null,
+    deadlineLabel: (CourseEntry) -> String? = { null },
 ) {
     var query by rememberSaveable(chooseForAttendance) { mutableStateOf("") }
     val entries = (courses as? LoadState.Ready)?.value.orEmpty()
@@ -114,12 +115,12 @@ fun CoursesScreen(
                 items(members) { course ->
                     val key = course.detailKey
                     if (key == null) {
-                        Surface(shape = MaterialTheme.shapes.medium) { CourseSummary(course) }
+                        Surface(shape = MaterialTheme.shapes.medium) { CourseSummary(course, deadline = deadlineLabel(course)) }
                     } else {
                         Surface(
                             onClick = { openCourse(key) },
                             shape = MaterialTheme.shapes.medium,
-                        ) { CourseSummary(course, opensCourse = true) }
+                        ) { CourseSummary(course, opensCourse = true, deadline = deadlineLabel(course)) }
                     }
                 }
             }
@@ -388,7 +389,9 @@ private fun LazyListScope.loadStatus(state: LoadState<*>, retry: () -> Unit) {
 }
 
 @Composable
-private fun CourseSummary(course: CourseEntry, opensCourse: Boolean = false, featured: Boolean = false) {
+private fun CourseSummary(
+    course: CourseEntry, opensCourse: Boolean = false, featured: Boolean = false, deadline: String? = null,
+) {
     Row(
         Modifier.fillMaxWidth().padding(16.dp),
         horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -400,6 +403,9 @@ private fun CourseSummary(course: CourseEntry, opensCourse: Boolean = false, fea
                 style = if (featured) MaterialTheme.typography.titleLarge else MaterialTheme.typography.titleMedium,
             )
             val details = listOfNotNull(course.className, course.teacher).distinct().filter { it != course.title }
+            if (deadline != null) {
+                Text(deadline, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+            }
             if (details.isNotEmpty()) {
                 Text(
                     details.joinToString(" · "),

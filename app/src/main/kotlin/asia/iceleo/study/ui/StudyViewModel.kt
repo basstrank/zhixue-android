@@ -27,6 +27,9 @@ import asia.iceleo.study.data.StudyApiException
 import asia.iceleo.study.data.StudySession
 import asia.iceleo.study.data.StudySessionStore
 import asia.iceleo.study.notify.NotificationCenter
+import asia.iceleo.study.notify.DeadlineCenter
+import asia.iceleo.study.notify.DeadlineBook
+import asia.iceleo.study.data.allLessonsFinished
 import asia.iceleo.study.notify.TaskCompletion
 import dagger.hilt.android.lifecycle.HiltViewModel
 import javax.inject.Inject
@@ -50,7 +53,10 @@ internal class StudyViewModel @Inject constructor(
     private val courseCache: OfflineCourseCache? = null,
     private val tasks: CourseTaskRepository = CourseTaskRepository(api, null),
     private val notificationCenter: NotificationCenter? = null,
+    val deadlines: DeadlineCenter? = null,
 ) : ViewModel() {
+    val deadlineBook = deadlines?.book ?: MutableStateFlow(DeadlineBook()).asStateFlow()
+    private var deadlineSync: Job? = null
     private val mutableState = MutableStateFlow<SessionState>(SessionState.Preparing)
     val state = mutableState.asStateFlow()
     private val mutableNotifications = MutableStateFlow(NotificationState())
@@ -88,6 +94,7 @@ internal class StudyViewModel @Inject constructor(
 
     private suspend fun activate(email: String, session: StudySession, saved: Boolean) {
         val restored = restoreReceipts(session)
+        deadlines?.activate(session.localId)
         wallet = WalletStore(viewModelScope, api, session, ::expireSession) { next ->
             if (isActiveSession(session)) updateSignedIn {
                 it.copy(balance = next.balance, wallet = next.wallet, recharge = next.recharge)
@@ -96,7 +103,11 @@ internal class StudyViewModel @Inject constructor(
         learning = LearningStore(
             viewModelScope, api, session, courseCache, sessionPersistenceLock, ::expireSession,
         ) { next ->
-            if (isActiveSession(session)) updateSignedIn { it.copy(learning = next) }
+            if (isActiveSession(session)) {
+                val previous = signedIn?.learning
+                if (deadlines != null && previous != null) updateDeadlines(session.localId, previous, next)
+                updateSignedIn { it.copy(learning = next) }
+            }
         }
         mutableState.value = SessionState.SignedIn(
             email, session, sessionSaved = saved,
@@ -338,6 +349,7 @@ internal class StudyViewModel @Inject constructor(
     }
 
     fun refreshInbox(force: Boolean = false) {
+        if (force) refreshDeadlines(force = true)
         refreshNotifications()
         refreshFeedback(force)
         if (force) {
@@ -370,9 +382,39 @@ internal class StudyViewModel @Inject constructor(
         }
     }
 
+    private fun updateDeadlines(owner: String, old: LearningState, next: LearningState) {
+        val center = deadlines ?: return
+        for (platform in LearningPlatform.entries) {
+            val catalog = next.catalog(platform)
+            if (catalog === old.catalog(platform)) continue
+            if (catalog is LoadState.Ready) {
+                center.catalog(owner, platform, catalog.value, platform in next.cachedCatalogs)
+            } else if (catalog == LoadState.Idle ||
+                (catalog as? LoadState.Failed)?.problem == ApiProblem.PLATFORM_LOGIN_REQUIRED
+            ) center.invalidate(owner, platform)
+        }
+        val detail = next.detail ?: return
+        if (detail === old.detail || detail.page.attendance) return
+        val lessons = (detail.content as? LoadState.Ready)?.value as? CourseContent.Lessons ?: return
+        lessons.entries.allLessonsFinished()?.let {
+            center.lessons(owner, detail.page.platform, detail.courseKey, it)
+        }
+    }
+
+    private fun refreshDeadlines(force: Boolean = false) {
+        val session = signedIn?.session ?: return
+        val center = deadlines ?: return
+        if (deadlineSync?.isActive == true) return
+        deadlineSync = viewModelScope.launch {
+            center.sync(session, force = force)
+            if (isActiveSession(session)) center.rollover(session.localId)
+        }
+    }
+
     /** 权限和本地历史独立于网络请求，离线时也可以打开通知设置。 */
     fun refreshNotifications() {
         val current = signedIn ?: return
+        if (notificationsVisible) refreshDeadlines()
         val center = notificationCenter ?: return
         if (notificationsVisible) refreshFeedback(force = false)
         mutableNotifications.update {
@@ -618,6 +660,9 @@ internal class StudyViewModel @Inject constructor(
         dashboardRequest?.cancel()
         lastAttendanceCheck = null
         notificationsRequest?.cancel()
+        deadlineSync?.cancel()
+        deadlineSync = null
+        deadlines?.clear(current.session.localId)
         feedbackRequest?.cancel()
         feedbackRequest = null
         lastFeedbackCheck = null
