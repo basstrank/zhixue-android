@@ -60,8 +60,8 @@ android {
         applicationId = "asia.iceleo.study"
         minSdk = 26
         targetSdk = 35
-        versionCode = 29
-        versionName = "0.2.14"
+        versionCode = 30
+        versionName = "0.2.15"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 

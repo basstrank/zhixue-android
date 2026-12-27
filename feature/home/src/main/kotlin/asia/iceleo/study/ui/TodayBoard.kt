@@ -57,6 +57,7 @@ internal fun TodayBoard(
     openTask: (DashboardTask) -> Unit,
     openPage: (StudyPage) -> Unit,
     openAnnouncements: () -> Unit,
+    openWeeklyReport: () -> Unit,
     requestedMetric: TodayMetric?,
     metricHandled: () -> Unit,
 ) {
@@ -87,9 +88,12 @@ internal fun TodayBoard(
     Surface(shape = MaterialTheme.shapes.large, color = colors.surface) {
         Column(Modifier.padding(start = 16.dp, end = 16.dp, bottom = 12.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("今日学习看板", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
-                Text("${now.monthValue}月${now.dayOfMonth}日", style = MaterialTheme.typography.labelMedium,
-                    color = colors.onSurfaceVariant)
+                Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
+                    Text("今日学习看板", style = MaterialTheme.typography.titleMedium)
+                    Text("${now.monthValue}月${now.dayOfMonth}日", modifier = Modifier.padding(start = 8.dp),
+                        style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant)
+                }
+                TextButton(onClick = openWeeklyReport) { Text("学习周报") }
                 IconButton(onClick = openAnnouncements) {
                     Icon(Icons.Outlined.Notifications, contentDescription = "网站公告", modifier = Modifier.heightIn(max = 20.dp))
                 }

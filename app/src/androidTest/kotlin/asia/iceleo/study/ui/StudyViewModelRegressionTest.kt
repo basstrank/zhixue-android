@@ -18,6 +18,8 @@ import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performScrollToNode
+import androidx.compose.ui.test.hasScrollToIndexAction
 import androidx.compose.ui.test.performTextInput
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.ViewModelStore
@@ -316,6 +318,101 @@ class StudyViewModelRegressionTest {
         } finally {
             release.countDown()
         }
+    }
+
+    private fun weekFixture(start: LocalDate, active: Boolean): String {
+        val days = (0L..6L).joinToString(",") { offset ->
+            val debit = active && offset == 0L
+            """{"date":"${start.plusDays(offset)}","amount":"${if (debit) "70.21" else "0"}","count":${if (debit) 501 else 0}}"""
+        }
+        val courses = if (active) """[{"platform":"CHAOXING","date":"$start","name":"概率论","completed":true,"progress":"已完成"},
+            {"platform":"ICVE","date":"$start","name":"电路分析","completed":false,"progress":"课件 1/4"}]""" else "[]"
+        return """{"start":"$start","end":"${start.plusDays(6)}","days":[$days],"courses":$courses,"unidentified":0}"""
+    }
+
+    @Test fun weeklyEntryRetriesAndReturnsFromWallet() {
+        val reads = AtomicInteger()
+        start { path ->
+            when (path) {
+                "/points/weekly" -> if (reads.incrementAndGet() == 1) 503 to "{}"
+                    else 200 to weekFixture(LocalDate.now(courseZone).weekStart(), true)
+                "/points/ledger", "/points/orders" -> 200 to """{"items":[]}"""
+                else -> 200 to "[]"
+            }
+        }
+        compose.setContent { ZhixueTheme { StudyApp(StudyAppearance.SYSTEM, {}, model) } }
+        waitForAccountText("学习周报")
+        compose.onNodeWithText("学习周报").performClick()
+        waitForAccountText(ApiProblem.SERVER.message)
+        compose.onNodeWithText("重试").performClick()
+        waitForAccountText("钱包扣款 · 501 笔")
+        compose.onNodeWithText("70.21").assertIsDisplayed()
+        compose.onNodeWithText("2 门").assertIsDisplayed()
+        compose.onNodeWithText("1 门").assertIsDisplayed()
+        compose.onNodeWithText("查看钱包").performClick()
+        waitForAccountText("R 点钱包")
+        compose.onNodeWithContentDescription("返回").performClick()
+        waitForAccountText("钱包扣款 · 501 笔")
+        compose.onNode(hasScrollToIndexAction()).performScrollToNode(hasText("电路分析"))
+        compose.onNodeWithText("电路分析").assertIsDisplayed()
+        compose.onNodeWithText("概率论").assertIsDisplayed()
+    }
+
+    @Test fun weeklyHistorySelectsCorrectDatesAndClearsPriorRows() {
+        val current = LocalDate.now(courseZone).weekStart()
+        compose.setContent {
+            ZhixueTheme {
+                WeeklyReportScreen("sample", { day ->
+                    readWeekFixture(day, day == current)
+                }, { error("unexpected expiry") }, {})
+            }
+        }
+        waitForAccountText("钱包扣款 · 501 笔")
+        compose.onNodeWithText("下一周").assertIsNotEnabled()
+        compose.onNodeWithText("上一周").performClick()
+        waitForAccountText("本周暂无扣款")
+        compose.onNodeWithText("70.21").assertDoesNotExist()
+        compose.onNodeWithText("下一周").assertIsEnabled()
+        compose.onNodeWithText("回到本周").performClick()
+        waitForAccountText("钱包扣款 · 501 笔")
+        compose.onNodeWithText("下一周").assertIsNotEnabled()
+    }
+
+    private fun readWeekFixture(day: LocalDate, active: Boolean) = WeeklyReport(
+        emptyList(), (0L..6L).map {
+            val paid = active && it == 0L
+            DailyDebits(day.plusDays(it), if (paid) 501 else 0, (if (paid) "70.21" else "0").toBigDecimal())
+        }, 0,
+    )
+
+    @Test fun weeklySlowReplyCannotReplaceTheNewWeek() {
+        val current = LocalDate.now(courseZone).weekStart()
+        val waiting = CompletableDeferred<Unit>()
+        val started = CompletableDeferred<Unit>()
+        compose.setContent {
+            ZhixueTheme {
+                WeeklyReportScreen("sample", { day ->
+                    if (day == current) { started.complete(Unit); waiting.await() }
+                    readWeekFixture(day, day == current)
+                }, { error("unexpected expiry") }, {})
+            }
+        }
+        compose.waitUntil(5_000) { started.isCompleted }
+        compose.onNodeWithText("上一周").performClick()
+        waitForAccountText("本周暂无扣款")
+        waiting.complete(Unit)
+        compose.waitForIdle()
+        compose.onNodeWithText("本周暂无扣款").assertIsDisplayed()
+        compose.onNodeWithText("70.21").assertDoesNotExist()
+    }
+
+    @Test fun weeklyExpiredSessionClosesReport() {
+        start { path -> if (path == "/points/weekly") 401 to "{}" else 200 to "[]" }
+        compose.setContent { ZhixueTheme { StudyApp(StudyAppearance.SYSTEM, {}, model) } }
+        waitForAccountText("学习周报")
+        compose.onNodeWithText("学习周报").performClick()
+        compose.waitUntil(10_000) { model.state.value is SessionState.SignedOut }
+        compose.onNodeWithText("学习周报").assertDoesNotExist()
     }
 
     @Test fun widgetOpensEachMetricOnceFromDashboardAndOtherTabs() {

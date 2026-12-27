@@ -60,6 +60,7 @@ fun DashboardScreen(
     refresh: () -> Unit,
     refreshTasks: () -> Unit,
     openAnnouncements: () -> Unit,
+    openWeeklyReport: () -> Unit,
     openPage: (StudyPage) -> Unit,
     openTask: (DashboardTask) -> Unit,
     /** True while a refresh is running even though the current groups stay on screen. */
@@ -95,7 +96,7 @@ fun DashboardScreen(
             ) {
                 item {
                     TodayBoard(loadedTasks, taskStates, attendance, refreshTasks, syncIcve, openTask,
-                        openPage, openAnnouncements, requestedMetric, metricHandled)
+                        openPage, openAnnouncements, openWeeklyReport, requestedMetric, metricHandled)
                 }
                 item {
                     BalanceCard(balance, refresh, "查看钱包", { openPage(StudyPage.WALLET) }, compact = true)

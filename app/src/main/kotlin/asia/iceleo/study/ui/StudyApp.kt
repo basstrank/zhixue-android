@@ -84,6 +84,7 @@ import asia.iceleo.study.data.LearningPlatform
 import asia.iceleo.study.data.StudyNotification
 import asia.iceleo.study.data.StudyPage
 import asia.iceleo.study.data.readerKey
+import asia.iceleo.study.data.weeklyReport
 import asia.iceleo.study.notify.NotificationTarget
 import asia.iceleo.study.ui.update.UpdateReminder
 import asia.iceleo.study.R
@@ -99,6 +100,7 @@ private const val COURSE_TASK_HISTORY = "courses/task-history/{source}"
 private const val MESSAGES = "messages"
 private const val FEEDBACK_REPLY = "messages/feedback/{id}"
 private const val WALLET = "wallet"
+private const val WEEKLY_REPORT = "weekly-report"
 private const val RECHARGE = "recharge"
 private const val PLATFORM_LOGIN_ROUTE = "platform-login/{platform}"
 private const val PLATFORM_LOGIN_SHOWN = "platform-login-shown"
@@ -322,6 +324,7 @@ internal fun SignedInApp(
         MESSAGES -> "消息中心"
         FEEDBACK_REPLY -> "反馈回复"
         WALLET -> "R 点钱包"
+        WEEKLY_REPORT -> "学习周报"
         RECHARGE -> "充值与兑换"
         PLATFORM_LOGIN_ROUTE -> loginPlatform?.let { "${it.label}登录" } ?: "平台登录"
         PREVIOUS_CHAOXING_LOGIN -> "学习通登录"
@@ -559,6 +562,7 @@ internal fun SignedInApp(
                     refresh = { model.refreshBalance() },
                     refreshTasks = { model.refreshToday(force = true) },
                     openAnnouncements = { nav.navigate(ANNOUNCEMENTS) { launchSingleTop = true } },
+                    openWeeklyReport = { nav.navigate(WEEKLY_REPORT) { launchSingleTop = true } },
                     openPage = openPage,
                     openTask = { task ->
                         task.id?.let { openTask(task.source, it) }
@@ -737,6 +741,15 @@ internal fun SignedInApp(
                 val title = destination.arguments?.getString("title")
                 val date = destination.arguments?.getString("publishedAt").orEmpty()
                 AnnouncementReader(latestState.announcements, title, date) { model.loadAnnouncements(force = true) }
+            }
+            composable(WEEKLY_REPORT) {
+                val session = latestState.session
+                WeeklyReportScreen(
+                    sessionKey = session.localId,
+                    load = { start -> model.api.weeklyReport(session.accessToken, start) },
+                    onExpired = { model.expireSession(session) },
+                    openWallet = { openPage(StudyPage.WALLET) },
+                )
             }
             composable(WALLET) {
                 val session = latestState.session

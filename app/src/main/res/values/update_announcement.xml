@@ -1,12 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <integer name="update_announcement_version">29</integer>
+    <integer name="update_announcement_version">30</integer>
     <string name="update_announcement_title">更新公告</string>
     <string name="update_announcement_version_label">知学 %1$s</string>
     <string name="update_announcement_confirm">知道了</string>
     <string-array name="update_announcement_notes">
-        <item>新增「今日学习」桌面小组件。在「我的」点「添加桌面小组件」，也可从桌面的小组件列表添加。</item>
-        <item>在桌面查看今日完成、剩余课程和待签到。点数字查看明细，点右上角刷新。</item>
-        <item>桌面仅展示汇总数据。退出登录后会清空，智慧职教签到仍需在看板中手动同步。</item>
+        <item>工作台新增「学习周报」，可查看本周和往期的学习进度。</item>
+        <item>同一门课每周只统计一次，已完成的课程集中展示。</item>
+        <item>按天查看钱包扣款笔数和 R 点消费，充值及退款不抵扣消费。</item>
     </string-array>
 </resources>
