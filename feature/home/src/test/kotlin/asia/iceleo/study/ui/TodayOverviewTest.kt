@@ -12,6 +12,32 @@ class TodayOverviewTest {
     private val empty = TodayAttendance(LoadState.Ready(emptyList()), LoadState.Ready(emptyList()), LoadState.Idle)
     private fun overview(vararg items: DashboardTask) = todayOverview(items.toList(), empty, now, true)
 
+    private val emptyGroups = DashboardTaskSource.entries.associateWith {
+        LoadState.Ready(emptyList<DashboardTask>())
+    }
+
+    @Test fun widgetUsesDashboardCountsAndNeverExposesNames() {
+        val done = task.copy(status = DashboardTaskStatus.COMPLETED)
+        val groups = emptyGroups + (task.source to LoadState.Ready(listOf(task, task.copy(id = "2"), done)))
+        assertEquals(TodaySummary("1", "1", "0", "00:40", false), todaySummary(groups, empty, now))
+        assertEquals(TodaySummary("0", "1", "0", null, false), todaySummary(groups, empty, now.plusDays(1)))
+    }
+
+    @Test fun widgetShowsLowerBoundsOnlyForIncompleteMetrics() {
+        val groups = emptyGroups - DashboardTaskSource.CHAOXING_ATTENDANCE +
+            (task.source to LoadState.Ready(listOf(task, task.copy(status = DashboardTaskStatus.COMPLETED))))
+        assertEquals(TodaySummary("1+", "1", "0", "00:40", true), todaySummary(groups, empty, now))
+        assertEquals(TodaySummary("—", "—", "—", null, true),
+            todaySummary(emptyMap(), empty.copy(classes = LoadState.Loading), now))
+    }
+
+    @Test fun widgetDistinguishesZeroFromPartialAttendance() {
+        val entry = AttendanceEntry("隐私", null, AttendanceStatus.NOT_SIGNED, activityKey = "a")
+        val signs = empty.copy(classes = LoadState.Ready(listOf(entry)), chats = LoadState.Failed("离线"))
+        assertEquals(TodaySummary("0", "0", "1+", null, true), todaySummary(emptyGroups, signs, now))
+        assertEquals(TodaySummary("0", "0", "0", null, false), todaySummary(emptyGroups, empty, now))
+    }
+
     @Test fun deviceDayExcludesOldMissingAndFutureTimes() {
         val done = task.copy(status = DashboardTaskStatus.COMPLETED, completedAt = "2026-12-26T16:00:00Z")
         val tasks = listOf(done, done.copy(id = "2", completedAt = "2026-12-26T15:59:59Z"),

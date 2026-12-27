@@ -18,6 +18,47 @@ data class TodayAttendance(
     val icve: LoadState<Map<CourseEntry, List<AttendanceEntry>>>,
 )
 
+/** Only aggregated values are passed to the launcher. */
+data class TodaySummary(
+    val completed: String,
+    val courses: String,
+    val pending: String,
+    val estimate: String?,
+    val partial: Boolean,
+)
+
+internal fun displayCount(value: Long, incomplete: Boolean) = when {
+    !incomplete -> value.toString()
+    value == 0L -> "—"
+    else -> "$value+"
+}
+
+internal fun TodayAttendance.missingSources() = buildList {
+    if (classes !is LoadState.Ready) add("学习通课程与班级")
+    if (chats !is LoadState.Ready) add("学习通群聊")
+    if (icve != LoadState.Idle && icve !is LoadState.Ready) add("智慧职教")
+}
+
+fun todaySummary(
+    states: Map<DashboardTaskSource, LoadState<List<DashboardTask>>>,
+    attendance: TodayAttendance,
+    now: ZonedDateTime,
+): TodaySummary {
+    val missing = DashboardTaskSource.entries.filter { states[it] !is LoadState.Ready }
+    val coursesMissing = missing.any { it != DashboardTaskSource.CHAOXING_ATTENDANCE }
+    val signsMissing = attendance.missingSources().isNotEmpty()
+    val tasks = states.values.flatMap { (it as? LoadState.Ready)?.value.orEmpty() }
+        .sortedByDescending(DashboardTask::updatedTime)
+    val board = todayOverview(tasks, attendance, now, !coursesMissing)
+    return TodaySummary(
+        displayCount(board.completed.size.toLong(), missing.isNotEmpty()),
+        displayCount(board.courseCount, coursesMissing),
+        displayCount(board.pending.size.toLong(), signsMissing),
+        board.completionTime.takeUnless { it == "暂无法估算" },
+        missing.isNotEmpty() || signsMissing,
+    )
+}
+
 internal data class PendingActivity(val entry: AttendanceEntry, val group: String, val course: CourseEntry? = null)
 
 internal data class TodayOverview(

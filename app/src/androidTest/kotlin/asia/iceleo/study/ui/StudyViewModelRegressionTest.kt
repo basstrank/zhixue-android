@@ -35,6 +35,7 @@ import asia.iceleo.study.data.update.UpdateResponse
 import asia.iceleo.study.ui.update.AppUpdate
 import asia.iceleo.study.ui.update.UpdateViewModel
 import asia.iceleo.study.ui.update.restoreUpdatePrefs
+import asia.iceleo.study.widget.WidgetTarget
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.net.HttpURLConnection
@@ -315,6 +316,36 @@ class StudyViewModelRegressionTest {
         } finally {
             release.countDown()
         }
+    }
+
+    @Test fun widgetOpensEachMetricOnceFromDashboardAndOtherTabs() {
+        start { 200 to "[]" }
+        val target = mutableStateOf<WidgetTarget?>(WidgetTarget.DONE)
+        compose.setContent {
+            ZhixueTheme {
+                StudyApp(StudyAppearance.SYSTEM, {}, model,
+                    widgetTarget = target.value, onWidgetHandled = { target.value = null })
+            }
+        }
+        val targets = listOf(WidgetTarget.DONE, WidgetTarget.COURSES, WidgetTarget.SIGNS, WidgetTarget.DONE)
+        for ((index, item) in targets.withIndex()) {
+            if (index > 0) compose.runOnIdle { target.value = item }
+            val title = requireNotNull(item.metric).title
+            waitForAccountText(title)
+            compose.onNodeWithText(title).assertIsDisplayed()
+            assertNull(target.value)
+            compose.onNodeWithText("关闭").performClick()
+            compose.onNodeWithText(title).assertDoesNotExist()
+            if (item == WidgetTarget.COURSES) compose.onNodeWithText("学习服务").performClick()
+        }
+    }
+
+    @Test fun widgetEntryIsAvailableInAccountAppearance() {
+        start { 200 to "[]" }
+        compose.setContent { ZhixueTheme { StudyApp(StudyAppearance.SYSTEM, {}, model) } }
+        waitForAccountText("学习服务")
+        compose.onNodeWithText("我的").performClick()
+        compose.onNodeWithText("添加桌面小组件").performScrollTo().assertIsDisplayed()
     }
 
     @Test fun todayBoardOpensThreeFilteredListsAndSyncsIcveOnDemand() {

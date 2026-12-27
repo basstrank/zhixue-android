@@ -20,6 +20,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -40,7 +41,7 @@ import asia.iceleo.study.data.StudyPage
 import java.time.ZonedDateTime
 import kotlinx.coroutines.delay
 
-private enum class Metric(val label: String, val title: String, val empty: String) {
+enum class TodayMetric(val label: String, val title: String, val empty: String) {
     DONE("今日完成", "今日完成的任务", "今天还没有完成的任务"),
     COURSES("剩余课程", "剩余课程明细", "暂无剩余课程"),
     SIGNS("待签到", "待签到活动", "暂无待签到活动"),
@@ -56,6 +57,8 @@ internal fun TodayBoard(
     openTask: (DashboardTask) -> Unit,
     openPage: (StudyPage) -> Unit,
     openAnnouncements: () -> Unit,
+    requestedMetric: TodayMetric?,
+    metricHandled: () -> Unit,
 ) {
     val owner = LocalLifecycleOwner.current
     val now by produceState(ZonedDateTime.now(), owner, tasks, attendance) {
@@ -71,13 +74,15 @@ internal fun TodayBoard(
     val board = remember(tasks, attendance, now, coursesMissing) {
         todayOverview(tasks, attendance, now, coursesMissing.isEmpty())
     }
-    val signsMissing = buildList {
-        if (attendance.classes !is LoadState.Ready) add("学习通课程与班级")
-        if (attendance.chats !is LoadState.Ready) add("学习通群聊")
-        if (attendance.icve != LoadState.Idle && attendance.icve !is LoadState.Ready) add("智慧职教")
-    }
+    val signsMissing = attendance.missingSources()
     val failures = listOf(attendance.classes, attendance.chats, attendance.icve).filterIsInstance<LoadState.Failed>()
-    var detail by rememberSaveable { mutableStateOf<Metric?>(null) }
+    var detail by rememberSaveable { mutableStateOf<TodayMetric?>(null) }
+    LaunchedEffect(requestedMetric) {
+        if (requestedMetric != null) {
+            detail = requestedMetric
+            metricHandled()
+        }
+    }
     val colors = MaterialTheme.colorScheme
     Surface(shape = MaterialTheme.shapes.large, color = colors.surface) {
         Column(Modifier.padding(start = 16.dp, end = 16.dp, bottom = 12.dp)) {
@@ -90,21 +95,17 @@ internal fun TodayBoard(
                 }
             }
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Metric.entries.forEach { metric ->
+                TodayMetric.entries.forEach { metric ->
                     val (count, incomplete) = when (metric) {
-                        Metric.DONE -> board.completed.size.toLong() to missing.isNotEmpty()
-                        Metric.COURSES -> board.courseCount to coursesMissing.isNotEmpty()
-                        Metric.SIGNS -> board.pending.size.toLong() to signsMissing.isNotEmpty()
+                        TodayMetric.DONE -> board.completed.size.toLong() to missing.isNotEmpty()
+                        TodayMetric.COURSES -> board.courseCount to coursesMissing.isNotEmpty()
+                        TodayMetric.SIGNS -> board.pending.size.toLong() to signsMissing.isNotEmpty()
                     }
-                    val shown = when {
-                        !incomplete -> count.toString()
-                        count == 0L -> "—"
-                        else -> "$count+"
-                    }
+                    val shown = displayCount(count, incomplete)
                     val tint = when (metric) {
-                        Metric.DONE -> colors.tertiary
-                        Metric.COURSES -> colors.primary
-                        Metric.SIGNS -> colors.secondary
+                        TodayMetric.DONE -> colors.tertiary
+                        TodayMetric.COURSES -> colors.primary
+                        TodayMetric.SIGNS -> colors.secondary
                     }
                     Surface(
                         onClick = { detail = metric }, modifier = Modifier.weight(1f),
@@ -127,9 +128,9 @@ internal fun TodayBoard(
     }
     val selected = detail ?: return
     val unavailable = when (selected) {
-        Metric.DONE -> missing.map { it.title }
-        Metric.COURSES -> coursesMissing.map { it.title }
-        Metric.SIGNS -> signsMissing
+        TodayMetric.DONE -> missing.map { it.title }
+        TodayMetric.COURSES -> coursesMissing.map { it.title }
+        TodayMetric.SIGNS -> signsMissing
     }
     val close = { detail = null }
     AlertDialog(
@@ -144,7 +145,7 @@ internal fun TodayBoard(
                         Text("尚未获取" + unavailable.joinToString("、") + "的数据。", color = colors.onSurfaceVariant)
                     }
                 }
-                if (selected == Metric.SIGNS) {
+                if (selected == TodayMetric.SIGNS) {
                     if (failures.isNotEmpty()) item { Text(failures.first().message, color = colors.error) }
                     items(board.pending) { activity ->
                         val entry = activity.entry
@@ -172,7 +173,7 @@ internal fun TodayBoard(
                         }
                     }
                 } else {
-                    val done = selected == Metric.DONE
+                    val done = selected == TodayMetric.DONE
                     val rows = if (done) board.completed else board.remaining
                     if (!done) item { Text("统计进行中、排队中和已暂停的课程，按当前进度估算完成时间。") }
                     if (rows.isEmpty() && unavailable.isEmpty()) item { Text(selected.empty) }

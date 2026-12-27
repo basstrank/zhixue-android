@@ -20,6 +20,8 @@ import asia.iceleo.study.notify.DeadlineCenter
 import asia.iceleo.study.notify.DeadlineNotifier
 import asia.iceleo.study.notify.NotificationSyncScheduler
 import asia.iceleo.study.notify.SystemNotifier
+import asia.iceleo.study.widget.WidgetDisplay
+import asia.iceleo.study.widget.WidgetSync
 import dagger.Module
 import dagger.Provides
 import dagger.hilt.InstallIn
@@ -50,6 +52,13 @@ internal object StudyModule {
     @Provides
     @Singleton
     fun sessionStore(@ApplicationContext context: Context): StudySessionStore = EncryptedStudySessionStore(context)
+
+    @Provides
+    @Singleton
+    fun widgetSync(@ApplicationContext context: Context, sessions: StudySessionStore, api: StudyApi): WidgetSync {
+        val display = WidgetDisplay(context)
+        return WidgetSync(sessions, api, display::installed, display::show)
+    }
 
     @Provides
     @Singleton

@@ -1,0 +1,9 @@
+<resources>
+    <color name="widget_background">#F9F9FF</color>
+    <color name="widget_column">#EEEFFC</color>
+    <color name="widget_text">#232446</color>
+    <color name="widget_muted">#555A7C</color>
+    <color name="widget_completed">#087462</color>
+    <color name="widget_courses">#5046D8</color>
+    <color name="widget_pending">#A74D05</color>
+</resources>

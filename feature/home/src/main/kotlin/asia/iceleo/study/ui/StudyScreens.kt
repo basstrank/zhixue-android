@@ -90,6 +90,7 @@ fun AccountScreen(
     appearance: StudyAppearance,
     changeAppearance: (StudyAppearance) -> Unit,
     checkForUpdate: (() -> Unit)? = null,
+    addWidget: (() -> Unit)? = null,
 ) {
     ScrollPage {
         AccountStatusHeader("我的", openPage)
@@ -121,6 +122,11 @@ fun AccountScreen(
             }
         }
         SectionTitle("外观")
+        addWidget?.let {
+            Surface(shape = MaterialTheme.shapes.medium) {
+                EntryRow("添加桌面小组件", Icons.Outlined.DateRange, it)
+            }
+        }
         AppearanceOptions(appearance, changeAppearance)
         OutlinedButton(onClick = signOut, modifier = Modifier.fillMaxWidth()) { Text("退出登录") }
     }

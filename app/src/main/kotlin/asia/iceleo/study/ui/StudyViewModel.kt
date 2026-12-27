@@ -31,6 +31,7 @@ import asia.iceleo.study.notify.DeadlineCenter
 import asia.iceleo.study.notify.DeadlineBook
 import asia.iceleo.study.data.allLessonsFinished
 import asia.iceleo.study.notify.TaskCompletion
+import asia.iceleo.study.widget.WidgetSync
 import dagger.hilt.android.lifecycle.HiltViewModel
 import javax.inject.Inject
 import kotlinx.coroutines.CancellationException
@@ -54,6 +55,7 @@ internal class StudyViewModel @Inject constructor(
     private val tasks: CourseTaskRepository = CourseTaskRepository(api, null),
     private val notificationCenter: NotificationCenter? = null,
     val deadlines: DeadlineCenter? = null,
+    private val widget: WidgetSync? = null,
 ) : ViewModel() {
     val deadlineBook = deadlines?.book ?: MutableStateFlow(DeadlineBook()).asStateFlow()
     private var deadlineSync: Job? = null
@@ -87,14 +89,17 @@ internal class StudyViewModel @Inject constructor(
     init {
         viewModelScope.launch {
             val cached = sessionStore.load()
-            if (cached == null) mutableState.value = SessionState.SignedOut()
-            else activate(cached.email, cached.session, saved = cached.saved)
+            if (cached == null) {
+                widget?.activate(null)
+                mutableState.value = SessionState.SignedOut()
+            } else activate(cached.email, cached.session, saved = cached.saved)
         }
     }
 
     private suspend fun activate(email: String, session: StudySession, saved: Boolean) {
         val restored = restoreReceipts(session)
         deadlines?.activate(session.localId)
+        widget?.activate(session.localId)
         wallet = WalletStore(viewModelScope, api, session, ::expireSession) { next ->
             if (isActiveSession(session)) updateSignedIn {
                 it.copy(
@@ -110,6 +115,10 @@ internal class StudyViewModel @Inject constructor(
                 val previous = signedIn?.learning
                 if (deadlines != null && previous != null) updateDeadlines(session.localId, previous, next)
                 updateSignedIn { it.copy(learning = next) }
+                if (previous == null || previous.chaoxingPendingAttendance != next.chaoxingPendingAttendance ||
+                    previous.chaoxingChatAttendance != next.chaoxingChatAttendance ||
+                    previous.icveAttendance != next.icveAttendance
+                ) updateWidget()
             }
         }
         mutableState.value = SessionState.SignedIn(
@@ -316,6 +325,15 @@ internal class StudyViewModel @Inject constructor(
 
     fun syncIcveAttendance() { learning?.loadIcveTodayAttendance() }
 
+    private fun updateWidget() {
+        val current = signedIn ?: return
+        if (current.dashboardRefreshing || current.dashboardTasks.isEmpty()) return
+        val learning = current.learning
+        widget?.dashboard(current.session.localId, current.dashboardTasks, TodayAttendance(
+            learning.chaoxingPendingAttendance, learning.chaoxingChatAttendance, learning.icveAttendance,
+        ))
+    }
+
     fun loadDashboardTasks() {
         val current = mutableState.value as? SessionState.SignedIn ?: return
         if (dashboardRequest?.isActive == true) return
@@ -343,6 +361,7 @@ internal class StudyViewModel @Inject constructor(
                 updateSignedIn { state -> state.copy(dashboardRefreshing = false) }
             }
             // 任务状态刷新后立刻对一次通知：完成状态以主站任务记录为准。
+            updateWidget()
             refreshNotifications()
         }
     }
@@ -702,6 +721,7 @@ internal class StudyViewModel @Inject constructor(
 
     fun signOut(message: String? = null) {
         val current = signedIn ?: return
+        widget?.activate(null)
         mutableState.value = SessionState.Preparing
         wallet?.cancel()
         wallet = null

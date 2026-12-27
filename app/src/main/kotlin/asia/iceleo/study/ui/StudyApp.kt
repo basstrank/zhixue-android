@@ -86,6 +86,9 @@ import asia.iceleo.study.data.StudyPage
 import asia.iceleo.study.data.readerKey
 import asia.iceleo.study.notify.NotificationTarget
 import asia.iceleo.study.ui.update.UpdateReminder
+import asia.iceleo.study.R
+import asia.iceleo.study.widget.TodayWidget
+import asia.iceleo.study.widget.WidgetTarget
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -124,6 +127,8 @@ internal fun StudyApp(
     onNotificationHandled: () -> Unit = {},
     updateReminder: UpdateReminder? = null,
     deadlineOwner: String? = null,
+    widgetTarget: WidgetTarget? = null,
+    onWidgetHandled: () -> Unit = {},
 ) {
     val state by model.state.collectAsStateWithLifecycle()
     val snackbar = remember { SnackbarHostState() }
@@ -136,6 +141,12 @@ internal fun StudyApp(
         }
         is SessionState.SignedOut -> {
             var publicPage by rememberSaveable { mutableStateOf<StudyPage?>(null) }
+            LaunchedEffect(widgetTarget) {
+                if (widgetTarget != null) {
+                    publicPage = null
+                    onWidgetHandled()
+                }
+            }
             val page = publicPage
             if (page == null) {
                 Scaffold(snackbarHost = { SnackbarHost(snackbar) }) { padding ->
@@ -203,7 +214,7 @@ internal fun StudyApp(
             }
             SignedInApp(
                 current, model, snackbar, appearance, changeAppearance, checkForUpdate, dashboardOverlay,
-                notificationTarget, onNotificationHandled, updateReminder, deadlineOwner,
+                notificationTarget, onNotificationHandled, updateReminder, deadlineOwner, widgetTarget, onWidgetHandled,
             )
         }
     }
@@ -223,8 +234,22 @@ internal fun SignedInApp(
     onNotificationHandled: () -> Unit = {},
     updateReminder: UpdateReminder? = null,
     deadlineOwner: String? = null,
+    widgetTarget: WidgetTarget? = null,
+    onWidgetHandled: () -> Unit = {},
 ) {
     val nav = rememberNavController()
+    var requestedMetric by rememberSaveable(state.session.localId) { mutableStateOf<TodayMetric?>(null) }
+    val entry by nav.currentBackStackEntryAsState()
+    LaunchedEffect(widgetTarget, state.session, entry != null) {
+        val target = widgetTarget ?: return@LaunchedEffect
+        if (entry == null) return@LaunchedEffect
+        // Recreate the dashboard at the top even when the previous list was scrolled far down.
+        nav.navigate(MainTab.DASHBOARD.route) {
+            popUpTo(nav.graph.findStartDestination().id) { inclusive = true }
+        }
+        requestedMetric = target.metric
+        onWidgetHandled()
+    }
     val ordersTab = rememberSaveable(state.session.localId) { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
@@ -259,7 +284,6 @@ internal fun SignedInApp(
     val latestState by rememberUpdatedState(state)
     val latestAppearance by rememberUpdatedState(appearance)
     val latestAppearanceChange by rememberUpdatedState(changeAppearance)
-    val entry by nav.currentBackStackEntryAsState()
     val activeEntry = entry
     val current = activeEntry?.destination?.route ?: MainTab.DASHBOARD.route
     LaunchedEffect(deadlineOwner, state.session) {
@@ -517,7 +541,7 @@ internal fun SignedInApp(
                 fadeOut(tween(180)) + slideOutHorizontally(tween(260)) { it / 8 }
             },
         ) {
-            composable(MainTab.DASHBOARD.route) {
+            composable(MainTab.DASHBOARD.route) { destination ->
                 LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { model.refreshToday() }
                 val learning = latestState.learning
                 DashboardScreen(
@@ -530,6 +554,8 @@ internal fun SignedInApp(
                     ),
                     syncIcve = model::syncIcveAttendance,
                     refreshing = latestState.dashboardRefreshing,
+                    requestedMetric = requestedMetric.takeIf { nav.currentBackStackEntry == destination },
+                    metricHandled = { requestedMetric = null },
                     refresh = { model.refreshBalance() },
                     refreshTasks = { model.refreshToday(force = true) },
                     openAnnouncements = { nav.navigate(ANNOUNCEMENTS) { launchSingleTop = true } },
@@ -680,6 +706,18 @@ internal fun SignedInApp(
                     appearance = latestAppearance,
                     changeAppearance = { latestAppearanceChange(it) },
                     checkForUpdate = checkForUpdate,
+                    addWidget = {
+                        // Some launchers accept the request but silently discard it under OEM policy.
+                        val requested = TodayWidget.pin(context)
+                        scope.launch {
+                            snackbar.currentSnackbarData?.dismiss()
+                            snackbar.showSnackbar(
+                                context.getString(if (requested) R.string.widget_pin_help else R.string.widget_add_help),
+                                withDismissAction = true,
+                                duration = SnackbarDuration.Long,
+                            )
+                        }
+                    },
                 )
             }
             composable(ANNOUNCEMENTS) {

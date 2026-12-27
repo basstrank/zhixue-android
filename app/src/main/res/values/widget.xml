@@ -1,0 +1,47 @@
+<resources>
+    <string name="widget_name">知学 · 今日学习</string>
+    <string name="widget_description">查看今日完成、剩余课程和待签到，点数字打开明细</string>
+    <string name="widget_refresh">刷新今日学习</string>
+    <string name="widget_completed">今日完成</string>
+    <string name="widget_courses">剩余课程</string>
+    <string name="widget_pending">待签到</string>
+    <string name="widget_initial">点击打开工作台</string>
+    <string name="widget_unknown">—</string>
+    <string name="widget_loading">正在刷新…</string>
+    <string name="widget_sign_in">点击登录知学</string>
+    <string name="widget_retry">刷新失败，点右上角重试</string>
+    <string name="widget_partial">部分数据未获取</string>
+    <string name="widget_estimate">预计 %1$s 完成</string>
+    <string name="widget_updated">%1$s 更新</string>
+    <string name="widget_add_help">长按桌面空白处，打开「小部件」或「小组件」，选择「知学 · 今日学习」。</string>
+    <string name="widget_pin_help">若未弹出确认框，请长按桌面空白处，在「小部件」或「小组件」中选择「知学 · 今日学习」。</string>
+    <style name="WidgetNumber">
+        <item name="android:layout_width">match_parent</item>
+        <item name="android:layout_height">0dp</item>
+        <item name="android:layout_weight">3</item>
+        <item name="android:gravity">center</item>
+        <item name="android:textStyle">bold</item>
+        <item name="android:text">@string/widget_unknown</item>
+        <item name="android:includeFontPadding">false</item>
+        <item name="android:maxLines">1</item>
+        <item name="android:autoSizeTextType">uniform</item>
+        <item name="android:autoSizeMinTextSize">11sp</item>
+        <item name="android:autoSizeMaxTextSize">26sp</item>
+        <item name="android:autoSizeStepGranularity">1sp</item>
+    </style>
+    <style name="WidgetLabel" parent="WidgetNumber">
+        <item name="android:layout_weight">2</item>
+        <item name="android:textStyle">normal</item>
+        <item name="android:textColor">@color/widget_text</item>
+        <item name="android:autoSizeMinTextSize">9sp</item>
+        <item name="android:autoSizeMaxTextSize">13sp</item>
+    </style>
+    <style name="WidgetColumn">
+        <item name="android:layout_width">0dp</item>
+        <item name="android:layout_height">match_parent</item>
+        <item name="android:layout_weight">1</item>
+        <item name="android:orientation">vertical</item>
+        <item name="android:padding">3dp</item>
+        <item name="android:background">@drawable/widget_column</item>
+    </style>
+</resources>

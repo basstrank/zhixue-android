@@ -64,6 +64,8 @@ fun DashboardScreen(
     openTask: (DashboardTask) -> Unit,
     /** True while a refresh is running even though the current groups stay on screen. */
     refreshing: Boolean = false,
+    requestedMetric: TodayMetric? = null,
+    metricHandled: () -> Unit = {},
 ) {
     val loadedTasks = remember(taskStates) {
         taskStates.values.flatMap { (it as? LoadState.Ready)?.value.orEmpty() }
@@ -92,7 +94,8 @@ fun DashboardScreen(
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 item {
-                    TodayBoard(loadedTasks, taskStates, attendance, refreshTasks, syncIcve, openTask, openPage, openAnnouncements)
+                    TodayBoard(loadedTasks, taskStates, attendance, refreshTasks, syncIcve, openTask,
+                        openPage, openAnnouncements, requestedMetric, metricHandled)
                 }
                 item {
                     BalanceCard(balance, refresh, "查看钱包", { openPage(StudyPage.WALLET) }, compact = true)

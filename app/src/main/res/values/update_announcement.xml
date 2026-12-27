@@ -1,12 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <integer name="update_announcement_version">28</integer>
+    <integer name="update_announcement_version">29</integer>
     <string name="update_announcement_title">更新公告</string>
     <string name="update_announcement_version_label">知学 %1$s</string>
     <string name="update_announcement_confirm">知道了</string>
     <string-array name="update_announcement_notes">
-        <item>新增 R 点消费预估。开始学习任务前，可在课程详情查看当前余额、预计消耗和预计剩余。</item>
-        <item>调整学习范围后立即重新估算。预计余额不足时显示还差多少 R 点，可直接打开钱包。</item>
-        <item>支持学习通、智慧树和智慧职教。预估仅供参考，实际扣点以钱包记录为准。</item>
+        <item>新增「今日学习」桌面小组件。在「我的」点「添加桌面小组件」，也可从桌面的小组件列表添加。</item>
+        <item>在桌面查看今日完成、剩余课程和待签到。点数字查看明细，点右上角刷新。</item>
+        <item>桌面仅展示汇总数据。退出登录后会清空，智慧职教签到仍需在看板中手动同步。</item>
     </string-array>
 </resources>
