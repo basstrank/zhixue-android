@@ -100,6 +100,7 @@ private const val RECHARGE = "recharge"
 private const val PLATFORM_LOGIN_ROUTE = "platform-login/{platform}"
 private const val PLATFORM_LOGIN_SHOWN = "platform-login-shown"
 private const val ACCOUNT_LOGIN_TARGET = "account-login-target"
+private const val TASK_REAUTHORIZED = "task-reauthorized"
 private const val PREVIOUS_CHAOXING_LOGIN = "chaoxing-login"
 private const val STUDY_PAGE_ROUTE = "study-page/{page}"
 private const val COURSE_DETAIL_ROUTE = "study-page/{page}/course/{course}"
@@ -387,12 +388,25 @@ internal fun SignedInApp(
     val openPlatformLogin: (LearningPlatform) -> Unit = remember(nav, model) {
         { platform ->
             val source = nav.currentBackStackEntry
-            if (source != null && source.destination.route in setOf(STUDY_PAGE_ROUTE, COURSE_DETAIL_ROUTE)) {
+            if (source != null && source.destination.route in setOf(
+                    STUDY_PAGE_ROUTE, COURSE_DETAIL_ROUTE, DASHBOARD_TASK_DETAIL, COURSE_TASK_HISTORY,
+                )
+            ) {
                 source.savedStateHandle[PLATFORM_LOGIN_SHOWN] = true
                 model.resetPlatformLogin()
                 nav.navigate("platform-login/${platform.name}") { launchSingleTop = true }
             }
         }
+    }
+    val authorizeTask: (DashboardTaskSource) -> Unit = { taskSource ->
+        val account = when (taskSource) {
+            DashboardTaskSource.CHAOXING -> LearningAccount.CHAOXING_COURSES
+            DashboardTaskSource.CHAOXING_ATTENDANCE -> LearningAccount.CHAOXING_ATTENDANCE
+            DashboardTaskSource.ZHIHUISHU -> LearningAccount.ZHIHUISHU
+            DashboardTaskSource.ICVE -> LearningAccount.ICVE
+        }
+        nav.currentBackStackEntry?.savedStateHandle?.set(ACCOUNT_LOGIN_TARGET, account.name)
+        openPlatformLogin(account.platform)
     }
     val learningResult = currentLearningPage?.let { page ->
         val learning = state.learning
@@ -537,18 +551,31 @@ internal fun SignedInApp(
                     if (page != null && course != null) CourseTaskKey(page, course) else null
                 }
                 val receipt = latestState.courseTaskReceipts[courseKey] as? LoadState.Failed
-                LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { model.loadDashboardTasks() }
+                val pending = courseKey?.takeIf { receipt?.problem == ApiProblem.COURSE_TASK_UNCONFIRMED }
+                val review = latestState.taskReview?.takeIf { it.key == pending }
+                val refresh = {
+                    if (pending != null) model.reviewCourseTasks(pending) else model.loadDashboardTasks()
+                }
+                LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { refresh() }
+                LifecycleEventEffect(Lifecycle.Event.ON_PAUSE) { pending?.let(model::closeTaskReview) }
+                val records = if (pending != null) review?.records ?: LoadState.Loading
+                    else latestState.dashboardTasks[source] ?: LoadState.Idle
+                fun finishReview(id: String?) {
+                    if (pending == null) return
+                    model.dismissCourseTaskFailure(pending, ApiProblem.COURSE_TASK_UNCONFIRMED, id) {
+                        if (nav.currentBackStackEntry == destination) nav.popBackStack()
+                    }
+                }
                 CourseTaskHistoryScreen(
                     title = "${source.title}任务",
-                    tasks = latestState.dashboardTasks[source] ?: LoadState.Idle,
-                    refresh = model::loadDashboardTasks,
+                    tasks = records,
+                    refresh = refresh,
                     open = { openTask(source, it) },
-                    confirmMissing = if (courseKey != null && receipt?.problem == ApiProblem.COURSE_TASK_UNCONFIRMED) {
-                        {
-                            model.dismissCourseTaskFailure(courseKey, ApiProblem.COURSE_TASK_UNCONFIRMED)
-                            nav.popBackStack()
-                        }
-                    } else null,
+                    confirmMissing = if (review?.canDismiss == true) ({ finishReview(null) }) else null,
+                    candidates = review?.candidates.orEmpty(),
+                    confirmExisting = if (pending != null) ({ finishReview(it) }) else null,
+                    authorize = if ((records as? LoadState.Failed)?.problem == ApiProblem.PLATFORM_LOGIN_REQUIRED)
+                        ({ authorizeTask(source) }) else null,
                 )
             }
             composable(DASHBOARD_TASK_DETAIL) { destination ->
@@ -556,6 +583,8 @@ internal fun SignedInApp(
                     it.name == destination.arguments?.getString("source")
                 } ?: return@composable
                 val taskId = destination.arguments?.getString("id") ?: return@composable
+                val authorized by destination.savedStateHandle.getStateFlow(TASK_REAUTHORIZED, false)
+                    .collectAsStateWithLifecycle()
                 DashboardTaskDetailRoute(
                     source = source,
                     taskId = taskId,
@@ -570,6 +599,25 @@ internal fun SignedInApp(
                     },
                     stopTask = model::stopChaoxingTask,
                     onSessionExpired = model::expireSession,
+                    authorize = { authorizeTask(source) },
+                    reauthorized = authorized,
+                    openWallet = { openPage(StudyPage.WALLET) },
+                    openHistory = { openTaskHistory(source) },
+                    openCourse = { id ->
+                        val page = LearningPage.forName(source.page.name)
+                        if (page != null && !page.attendance && nav.currentBackStackEntry == destination) {
+                            val key = if (page.platform == LearningPlatform.ICVE) {
+                                (latestState.learning.catalog(page.platform) as? LoadState.Ready)?.value
+                                    ?.singleOrNull { it.icveCourse?.courseId == id }?.detailKey
+                            } else id
+                            if (key == null) openStudyPage(page.page) else {
+                                model.loadCourses(page.platform, force = true)
+                                nav.navigate("study-page/${page.page.name}/course/${Uri.encode(key)}") {
+                                    launchSingleTop = true
+                                }
+                            }
+                        }
+                    },
                 )
             }
             composable(MESSAGES) {
@@ -738,6 +786,9 @@ internal fun SignedInApp(
                         nav.currentBackStackEntry == destination
                     ) {
                         account?.let(model::checkLearningAccount)
+                        if (source?.destination?.route == DASHBOARD_TASK_DETAIL) {
+                            source.savedStateHandle[TASK_REAUTHORIZED] = true
+                        }
                         closePlatformLogin()
                         scope.launch { snackbar.showSnackbar("${platform.label}登录成功") }
                     }
@@ -785,6 +836,7 @@ internal fun SignedInApp(
                                     learning.cachedCatalogs[page.platform] == null,
                                 receipt = latestState.courseTaskReceipts[taskKey] ?: LoadState.Idle,
                                 confirmedTaskId = latestState.confirmedTaskIds[taskKey],
+                                active = latestState.hasActiveCourseTask(taskKey),
                                 start = { model.startCourseTask(taskKey, it) },
                                 openTask = { openTask(source, it) },
                                 openTasks = { openTaskHistory(source) },

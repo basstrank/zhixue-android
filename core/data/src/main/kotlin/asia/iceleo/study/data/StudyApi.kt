@@ -615,7 +615,7 @@ class StudyApi(
                     ) stream?.readError() else null
                     val problem = when {
                         status == 429 -> ApiProblem.RATE_LIMITED
-                        courseStart && status >= 500 -> ApiProblem.COURSE_TASK_UNCONFIRMED
+                        courseStart && (status == 408 || status >= 500) -> ApiProblem.COURSE_TASK_UNCONFIRMED
                         status >= 500 -> ApiProblem.SERVER
                         token != null && !learning && status == 401 && (!nativeOperation || body == null) ->
                             ApiProblem.SESSION_EXPIRED

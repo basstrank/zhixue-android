@@ -54,6 +54,7 @@ fun CourseTaskControls(
     /** Last task the server confirmed for this course, kept even after a failed attempt. */
     confirmedTaskId: String? = null,
     lessons: CourseContent.Lessons? = null,
+    active: Boolean = false,
 ) {
     val context = LocalContext.current
     val preferences = remember(context, platform) {
@@ -144,7 +145,7 @@ fun CourseTaskControls(
             }
             Text(scopeSummary, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             Button(
-                enabled = enabled && validRange && !busy && !unconfirmed,
+                enabled = enabled && validRange && !busy && !unconfirmed && !active,
                 modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
                 onClick = {
                     openOnSuccess = true
@@ -159,6 +160,10 @@ fun CourseTaskControls(
                 Text(if (busy) "正在创建任务…" else "开始学习任务", Modifier.padding(start = 6.dp))
             }
             val openable = (receipt as? LoadState.Ready)?.value ?: confirmedTaskId
+            if (active && !unconfirmed && failed?.problem != ApiProblem.COURSE_TASK_ACTIVE) {
+                Text("已有任务尚未结束，请先核对最新状态。", style = MaterialTheme.typography.bodyMedium)
+                OutlinedButton(onClick = openTasks, modifier = Modifier.fillMaxWidth()) { Text("查看任务记录") }
+            }
             if (openable != null) {
                 OutlinedButton(onClick = { openTask(openable) }, modifier = Modifier.fillMaxWidth()) {
                     Text(if (receipt is LoadState.Ready) "查看已创建的任务" else "打开上次创建的任务")

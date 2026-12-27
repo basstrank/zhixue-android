@@ -107,6 +107,15 @@ class StudyApiTest {
     }
 
     @Test
+    fun aTimeoutReplyCannotBeTreatedAsAClearRejectionOfTaskCreation() {
+        respond(408, "{}")
+        assertProblem(ApiProblem.COURSE_TASK_UNCONFIRMED) {
+            api.startChaoxingTask("session", "12_34", CourseTaskOptions())
+        }
+        assertEquals(1, server.requestCount)
+    }
+
+    @Test
     fun aConnectionLostAfterSendingTheTaskIsNotSafeToRepeatEvenWhenOffline() {
         val offline = StudyApi(server.url("/api/v1").toString(), networkAvailable = { false })
         server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AFTER_REQUEST))

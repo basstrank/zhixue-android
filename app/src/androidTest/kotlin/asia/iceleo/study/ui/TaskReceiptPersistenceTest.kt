@@ -82,6 +82,7 @@ class TaskReceiptPersistenceTest {
                         "/points/balance" -> 200 to """{"balance":"70"}"""
                         "/course/courses" -> 200 to """{"courses":[{"id":"81_104_207","name":"课程"}]}"""
                         "/course/chapters/81_104_207" -> 200 to """{"chapters":[]}"""
+                        "/course/tasks" -> 200 to "[]"
                         "/course/start" -> {
                             val number = starts.incrementAndGet()
                             onStart() to """{"task_id":"task-$number"}"""
@@ -149,6 +150,11 @@ class TaskReceiptPersistenceTest {
         assertEquals(restored, (model.state.value as SessionState.SignedIn).courseTaskReceipts[key])
         assertEquals(1, starts.get())
 
+        main { model.dismissCourseTaskFailure(key, unconfirmed) }
+        instrumentation.waitForIdleSync()
+        assertEquals(restored, open().courseTaskReceipts[key])
+        main { model.reviewCourseTasks(key) }
+        awaitState { it.taskReview?.records is LoadState.Ready }
         main { model.dismissCourseTaskFailure(key, unconfirmed) }
         awaitState { key !in it.courseTaskReceipts }
         assertTrue(open().courseTaskReceipts.isEmpty())

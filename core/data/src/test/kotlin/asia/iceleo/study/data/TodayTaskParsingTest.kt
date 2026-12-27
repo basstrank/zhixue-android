@@ -10,6 +10,14 @@ class TodayTaskParsingTest {
     private fun parse(json: String, source: DashboardTaskSource = DashboardTaskSource.CHAOXING) =
         readDashboardTasks(JSONArray("[$json]"), source).single()
 
+    @Test fun failureReasonsUseSanitizedServerEvidence() {
+        assertEquals("登录失效", parse("""{"status":"failed","error_message":"登录失效"}""").statusMessage)
+        assertEquals("请求超时", parse("""{"status":"error","error":"请求超时"}""").statusMessage)
+        assertEquals("此条日志包含敏感信息，已隐藏。",
+            parse("""{"status":"failed","error":"cookie=private"}""").statusMessage)
+        assertNull(parse("""{"status":"completed","error":"历史错误"}""").statusMessage)
+    }
+
     @Test fun explicitCompletionWinsAndCreationIsNotCompletion() {
         val task = parse("""{"status":"completed","created_at":1,"updated_at":3,"finished_at":2}""")
         assertEquals("2", task.completedAt)

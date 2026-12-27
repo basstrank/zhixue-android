@@ -315,16 +315,36 @@ fun CourseTaskHistoryScreen(
     refresh: () -> Unit,
     open: (String) -> Unit,
     confirmMissing: (() -> Unit)? = null,
+    candidates: Set<String> = emptySet(),
+    confirmExisting: ((String) -> Unit)? = null,
+    authorize: (() -> Unit)? = null,
 ) {
     LearningList(title, tasks, refresh) {
         if (tasks is LoadState.Ready) {
+            if (confirmExisting != null) {
+                item {
+                    Text(when {
+                        confirmMissing == null -> "同一课程已有任务，请核对编号和时间。任务状态确认前不能重新提交。"
+                        candidates.isNotEmpty() -> "找到同一课程的记录，请核对编号和时间。确认后将保留该任务，无需再次提交。"
+                        else -> "请核对下方记录。只有确认本次任务未创建，才可返回课程重新提交。"
+                    })
+                }
+            }
             if (tasks.value.isEmpty()) item { LearningEmpty("暂无任务记录") }
-            items(tasks.value) { task -> DashboardTaskCard(task) { task.id?.let(open) } }
+            items(tasks.value.sortedByDescending { it.id in candidates }) { task ->
+                DashboardTaskCard(task) { task.id?.let(open) }
+                val id = task.id
+                if (confirmExisting != null && id != null && id in candidates) {
+                    Text("任务编号 $id", style = MaterialTheme.typography.bodySmall)
+                    OutlinedButton(onClick = { confirmExisting(id) }) { Text("确认是本次任务，返回课程") }
+                }
+            }
             if (confirmMissing != null) {
                 item { OutlinedButton(onClick = confirmMissing) { Text("已核对，本次任务未创建，返回课程") } }
             }
         } else {
             loadStatus(tasks, refresh)
+            if (authorize != null) item { OutlinedButton(onClick = authorize) { Text("重新授权") } }
         }
     }
 }

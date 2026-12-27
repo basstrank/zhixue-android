@@ -93,6 +93,11 @@ class CourseTaskRepository(private val api: StudyApi, private val receipts: Rece
         return taskId
     }
 
+    suspend fun confirmReviewed(session: StudySession, page: LearningPage, course: String, taskId: String) {
+        receipts?.confirm(session.localId, page, course, taskId)
+        forget(session.localId, page, course)
+    }
+
     suspend fun dismiss(session: StudySession, page: LearningPage, course: String) {
         val owner = session.localId
         receipts?.dismiss(owner, page, course)

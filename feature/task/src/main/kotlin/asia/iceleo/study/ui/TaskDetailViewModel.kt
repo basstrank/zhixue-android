@@ -32,8 +32,15 @@ internal data class TaskDetailState(
 ) {
     fun tasks(listed: LoadState<List<DashboardTask>>?): LoadState<List<DashboardTask>> {
         if (task == null) return listed?.takeUnless { it == LoadState.Idle } ?: failure ?: LoadState.Idle
-        val original = (listed as? LoadState.Ready)?.value?.firstOrNull { it.id == task.id }
-        val shown = if (task.title == task.source.title && original != null) task.copy(title = original.title) else task
+        val original = (listed as? LoadState.Ready)?.value?.firstOrNull { it.source == task.source && it.id == task.id }
+        val sameStatus = original?.takeIf { it.status == task.status }
+        val shown = if (original == null) task else task.copy(
+            title = if (task.title == task.source.title) original.title else task.title,
+            courseId = task.courseId ?: original.courseId,
+            courseIds = task.courseIds.ifEmpty { original.courseIds },
+            statusMessage = task.statusMessage ?: sameStatus?.statusMessage,
+            failureCode = task.failureCode ?: sameStatus?.failureCode,
+        )
         return LoadState.Ready(listOf(shown))
     }
 

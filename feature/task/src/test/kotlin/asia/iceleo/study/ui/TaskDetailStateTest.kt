@@ -11,6 +11,18 @@ class TaskDetailStateTest {
     private val source = DashboardTaskSource.CHAOXING
     private val running = DashboardTask(source, "task", source.title, DashboardTaskStatus.RUNNING, null, "2/129")
 
+    @Test fun sparseFailureStatusRetainsOnlyMatchingListContext() {
+        val listed = running.copy(status = DashboardTaskStatus.FAILED, courseId = "81", statusMessage = "登录失效")
+        val failed = running.copy(status = DashboardTaskStatus.FAILED)
+        val list = LoadState.Ready(listOf(listed))
+        val result = (TaskDetailState(failed).tasks(list) as LoadState.Ready).value.single()
+        assertEquals("81", result.courseId)
+        assertEquals("登录失效", result.statusMessage)
+        assertNull((TaskDetailState(running).tasks(list) as LoadState.Ready).value.single().statusMessage)
+        val other = LoadState.Ready(listOf(listed.copy(source = DashboardTaskSource.ICVE)))
+        assertNull((TaskDetailState(failed).tasks(other) as LoadState.Ready).value.single().courseId)
+    }
+
     @Test
     fun stalledProgressKeepsTheLastChangeTimeSeparateFromTheLastQuery() {
         var state = TaskDetailState().withStatus(running, readAt = 1_000)

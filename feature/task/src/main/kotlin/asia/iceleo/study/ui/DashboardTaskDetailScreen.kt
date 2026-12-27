@@ -4,6 +4,7 @@ import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
@@ -12,6 +13,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
@@ -26,6 +28,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -36,6 +39,7 @@ import asia.iceleo.study.data.DashboardTask
 import asia.iceleo.study.data.DashboardTaskLog
 import asia.iceleo.study.data.DashboardTaskSource
 import asia.iceleo.study.data.DashboardTaskStatus
+import kotlinx.coroutines.launch
 
 @Composable
 fun DashboardTaskDetailScreen(
@@ -54,8 +58,19 @@ fun DashboardTaskDetailScreen(
     lastQueriedAt: Long? = null,
     /** How long the reported progress has not moved, once it exceeds the warning threshold. */
     stalledForMs: Long? = null,
+    loginRequired: Boolean = false,
+    reauthorized: Boolean = false,
+    authorize: (() -> Unit)? = null,
+    openWallet: (() -> Unit)? = null,
+    openHistory: (() -> Unit)? = null,
+    retry: ((DashboardTask) -> Unit)? = null,
+    checking: Boolean = false,
+    checkError: String? = null,
 ) {
     val task = (tasks as? LoadState.Ready)?.value?.firstOrNull { it.id == taskId }
+    val issue = taskIssue(task, logs?.entries.orEmpty(), loginRequired)
+    val list = rememberLazyListState()
+    val scope = rememberCoroutineScope()
     val showStop = stopTask != null && task != null && !task.status.terminal && task.status != DashboardTaskStatus.STOPPING
     val canStop = showStop && !anotherStopInProgress && (stopState == LoadState.Idle || stopState is LoadState.Failed)
     var confirmStop by rememberSaveable(taskId) { mutableStateOf(false) }
@@ -77,6 +92,7 @@ fun DashboardTaskDetailScreen(
     }
     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
         LazyColumn(
+            state = list,
             modifier = Modifier.widthIn(max = 640.dp).fillMaxSize(),
             contentPadding = PaddingValues(horizontal = 20.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -186,6 +202,41 @@ fun DashboardTaskDetailScreen(
                                     )
                                 }
                             }
+                        }
+                    }
+                }
+            }
+            if (issue != null) item {
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = MaterialTheme.shapes.large,
+                    color = MaterialTheme.colorScheme.secondaryContainer,
+                ) {
+                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        val resolved = issue == TaskIssue.LOGIN && reauthorized && !loginRequired
+                        Text(if (resolved) "平台已重新授权" else issue.title, style = MaterialTheme.typography.titleMedium)
+                        Text(if (resolved) "原任务未自动重启，请先核对任务记录。" else issue.hint,
+                            style = MaterialTheme.typography.bodyMedium)
+                        checkError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            if (issue == TaskIssue.LOGIN && !resolved && authorize != null) {
+                                OutlinedButton(onClick = authorize) { Text("重新授权") }
+                            } else if (issue == TaskIssue.FUNDS && openWallet != null) {
+                                OutlinedButton(onClick = openWallet) { Text("打开 R 点钱包") }
+                            } else if (task?.status == DashboardTaskStatus.FAILED && task.retryCourseId() != null &&
+                                issue != TaskIssue.ACTIVE && retry != null
+                            ) {
+                                OutlinedButton(onClick = { retry(task) }, enabled = !checking) {
+                                    Text(if (checking) "核对记录中…" else "返回课程重试")
+                                }
+                            }
+                            if (openHistory != null) {
+                                TextButton(onClick = openHistory) { Text("查看任务记录") }
+                            }
+                            TextButton(onClick = {
+                                if (source.logPath != null && logs?.loading == false) refreshLogs()
+                                scope.launch { list.animateScrollToItem(2) }
+                            }) { Text(if (source.logPath == null) "查看执行消息" else "查看日志") }
                         }
                     }
                 }

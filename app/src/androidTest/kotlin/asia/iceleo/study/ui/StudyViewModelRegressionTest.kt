@@ -565,16 +565,20 @@ class StudyViewModelRegressionTest {
         }
     }
 
-    private fun openChaoxingCourse(createTask: () -> Pair<Int, String>) {
+    private fun openChaoxingCourse(
+        records: () -> Pair<Int, String> = { 200 to "[]" },
+        createTask: () -> Pair<Int, String>,
+    ) {
         start { path ->
             when (path) {
                 "/course/courses" -> 200 to """{"courses":[{"id":"81_104_207","name":"测试课程"}]}"""
                 "/course/chapters/81_104_207" -> 200 to """{"chapters":[]}"""
                 "/course/login" -> 200 to """{"logged_in":true}"""
                 "/course/start" -> createTask()
+                "/course/tasks" -> records()
                 "/chaoxing/tasks", "/chaoxing/chat-activities" -> 200 to """{"data":[]}"""
                 "/points/ledger", "/points/orders" -> 200 to """{"items":[]}"""
-                "/course/tasks", "/chaoxing/task-list", "/course/zhihuishu/tasks", "/icve/tasks" -> 200 to "[]"
+                "/chaoxing/task-list", "/course/zhihuishu/tasks", "/icve/tasks" -> 200 to "[]"
                 else -> error(path)
             }
         }
@@ -583,6 +587,93 @@ class StudyViewModelRegressionTest {
         compose.onNodeWithText("学习服务").performClick()
         compose.onAllNodesWithText("课程与章节")[0].performClick()
         compose.onNodeWithText("测试课程").performClick()
+    }
+
+    @Test fun reviewBlocksCachedDismissalAndCanRecoverAnExistingTask() {
+        val starts = AtomicInteger()
+        val release = CountDownLatch(1)
+        openChaoxingCourse(records = {
+            if (starts.get() == 0) 200 to "[]" else {
+                check(release.await(8, TimeUnit.SECONDS))
+                200 to """[{"id":"real","course_ids":["81_104_207"],"status":"running","course_name":"同一课程"}]"""
+            }
+        }) { starts.incrementAndGet(); 503 to "{}" }
+        compose.onNodeWithText("开始学习任务").performScrollTo().performClick()
+        compose.onNodeWithText("查看任务记录").performScrollTo().performClick()
+        try {
+            compose.onNodeWithText("已核对，本次任务未创建，返回课程").assertDoesNotExist()
+        } finally {
+            release.countDown()
+        }
+        waitForAccountText("同一课程")
+        compose.onNodeWithText("已核对，本次任务未创建，返回课程").assertDoesNotExist()
+        compose.onNodeWithText("确认是本次任务，返回课程").performScrollTo().performClick()
+        waitForAccountText("查看已创建的任务")
+        assertEquals("real", (model.state.value as SessionState.SignedIn).confirmedTaskIds.values.single())
+        compose.onNodeWithText("开始学习任务").performScrollTo().assertIsNotEnabled()
+        main { model.startCourseTask(CourseTaskKey(LearningPage.CHAOXING_COURSES, "81_104_207"), CourseTaskOptions()) }
+        compose.waitForIdle()
+        assertEquals(1, starts.get())
+    }
+
+    private fun openFailure(reason: String, starts: AtomicInteger, extra: String = "") {
+        val record = """{"id":"45","course_id":"81_104_207","course_name":"异常示例","status":"failed"}"""
+        start { path ->
+            when (path) {
+                "/course/tasks" -> 200 to "[$record$extra]"
+                "/course/status/45" -> 200 to """{"status":"failed","error_message":"$reason"}"""
+                "/course/status/new" -> 200 to """{"status":"queued"}"""
+                "/course/logs/new" -> 200 to """{"data":[]}"""
+                "/course/logs/45" -> 200 to """{"data":[{"level":"info","message":"测试日志"}],"cursor":1}"""
+                "/course/courses" -> 200 to """{"courses":[{"id":"81_104_207","name":"测试课程"}]}"""
+                "/course/chapters/81_104_207" -> 200 to """{"chapters":[]}"""
+                "/course/login" -> 200 to """{"logged_in":true}"""
+                "/course/start" -> { starts.incrementAndGet(); 200 to """{"task_id":"new"}""" }
+                "/chaoxing/task-list", "/course/zhihuishu/tasks", "/icve/tasks" -> 200 to "[]"
+                else -> 404 to "{}"
+            }
+        }
+        compose.setContent { ZhixueTheme { StudyApp(StudyAppearance.SYSTEM, {}, model) } }
+        waitForAccountText("学习服务")
+        compose.onNodeWithContentDescription("消息中心").performClick()
+        waitForAccountText("异常示例")
+        compose.onNodeWithText("任务").performClick()
+        compose.onNodeWithText("异常示例").performClick()
+    }
+
+    @Test fun failureOpensCorrectAuthorizationAndNeverRestartsTheTask() {
+        val starts = AtomicInteger()
+        openFailure("学习通登录已过期", starts)
+        waitForAccountText("重新授权")
+        compose.onNodeWithText("重新授权").performScrollTo().performClick()
+        waitForAccountText("学习通登录")
+        main { model.signInPlatform(platform, "fixture", "fixture") }
+        waitForAccountText("刷新任务状态")
+        assertEquals(0, starts.get())
+    }
+
+    @Test fun networkFailureOpensLogsAndChecksRecordsBeforeManualRetry() {
+        val starts = AtomicInteger()
+        openFailure("请求超时", starts)
+        waitForAccountText("网络连接异常")
+        compose.onNodeWithText("查看日志").performScrollTo().performClick()
+        compose.onNodeWithText("测试日志").assertIsDisplayed()
+        compose.onNodeWithText("返回课程重试").performScrollTo().performClick()
+        waitForAccountText("开始学习任务")
+        assertEquals(0, starts.get())
+        compose.onNodeWithText("开始学习任务").performScrollTo().performClick()
+        waitForAccountText("任务编号 new")
+        assertEquals(1, starts.get())
+    }
+
+    @Test fun retryCannotCreateAnotherTaskWhileSameCourseIsRunning() {
+        val starts = AtomicInteger()
+        openFailure("请求超时", starts, """,{"id":"46","course_id":"81_104_207","status":"running"}""")
+        waitForAccountText("网络连接异常")
+        compose.onNodeWithText("返回课程重试").performScrollTo().performClick()
+        waitForAccountText("同一课程已有任务，请先核对任务记录。")
+        compose.onNodeWithText("开始学习任务").assertDoesNotExist()
+        assertEquals(0, starts.get())
     }
 
     @Test fun courseStartShowsTheShortfallAndRequiresReviewAfterALostReceipt() {

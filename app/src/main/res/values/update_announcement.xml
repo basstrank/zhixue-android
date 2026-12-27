@@ -1,12 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <integer name="update_announcement_version">26</integer>
+    <integer name="update_announcement_version">27</integer>
     <string name="update_announcement_title">更新公告</string>
     <string name="update_announcement_version_label">知学 %1$s</string>
     <string name="update_announcement_confirm">知道了</string>
     <string-array name="update_announcement_notes">
-        <item>在课程列表和详情查看截止日期与剩余天数。平台未提供日期时，可在课程详情中补充。</item>
-        <item>课程截止前 7 天、3 天和 1 天各提醒一次。改期后按新日期提醒，已完成的课程停止提醒。</item>
-        <item>点顶部铃铛，在「课程截止」查看待截止课程。开启系统通知后，应用在后台也能提醒。</item>
+        <item>新增异常任务处理。在任务详情查看失败原因和日志，平台登录失效时可直接重新授权。</item>
+        <item>返回课程重试前会先核对任务记录。重新授权和查看记录都不会自动创建任务。</item>
+        <item>提交结果不明确时，先查找同一课程的记录，确认后即可找回已有任务。</item>
     </string-array>
 </resources>

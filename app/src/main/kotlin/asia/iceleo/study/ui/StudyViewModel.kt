@@ -546,10 +546,10 @@ internal class StudyViewModel @Inject constructor(
     fun startCourseTask(key: CourseTaskKey, options: CourseTaskOptions) {
         val current = mutableState.value as? SessionState.SignedIn ?: return
         if (key.page.attendance || courseTaskCreationRequests[key]?.isActive == true ||
-            key.page.platform in current.learning.cachedCatalogs
+            key.page.platform in current.learning.cachedCatalogs || current.hasActiveCourseTask(key)
         ) return
-        val course = current.learning.course(key.page.platform, key.courseKey) ?: return
-        val courseId = if (key.page.platform == LearningPlatform.ICVE) course.icveCourse?.courseId else key.courseKey
+        if (current.learning.course(key.page.platform, key.courseKey) == null) return
+        val courseId = current.platformCourseId(key)
         if (courseId.isNullOrBlank()) return
         val detail = current.learning.detail
         if (detail?.page != key.page || detail.courseKey != key.courseKey) return
@@ -581,32 +581,79 @@ internal class StudyViewModel @Inject constructor(
         }
     }
 
-    fun dismissCourseTaskFailure(key: CourseTaskKey, problem: ApiProblem) {
+    fun reviewCourseTasks(key: CourseTaskKey) {
+        val current = signedIn ?: return
+        val failure = current.courseTaskReceipts[key] as? LoadState.Failed ?: return
+        if (failure.problem != ApiProblem.COURSE_TASK_UNCONFIRMED || key.page.attendance) return
+        val source = DashboardTaskSource.entries.firstOrNull { it.page == key.page.page } ?: return
+        val id = current.platformCourseId(key)?.takeIf(String::isNotBlank) ?: return
+        val request = CourseTaskReview(key, id, current.confirmedTaskIds[key])
+        updateSignedIn { it.copy(taskReview = request) }
+        viewModelScope.launch {
+            loadAuthenticated({ api.dashboardTasks(current.session.accessToken, source) }) { state, result ->
+                // A late response for a previous visit must never unlock a new attempt.
+                if (state.taskReview !== request || state.courseTaskReceipts[key] !== failure) state
+                else state.copy(
+                    taskReview = request.copy(records = result),
+                    dashboardTasks = if (result is LoadState.Ready) state.dashboardTasks + (source to result)
+                        else state.dashboardTasks,
+                )
+            }
+        }
+    }
+
+    fun closeTaskReview(key: CourseTaskKey) {
+        updateSignedIn { if (it.taskReview?.key == key) it.copy(taskReview = null) else it }
+    }
+
+    fun dismissCourseTaskFailure(
+        key: CourseTaskKey,
+        problem: ApiProblem,
+        existingId: String? = null,
+        onResolved: () -> Unit = {},
+    ) {
         val current = signedIn ?: return
         val failure = current.courseTaskReceipts[key] as? LoadState.Failed ?: return
         if (failure.problem != problem || courseTaskCreationRequests[key]?.isActive == true) return
+        if (problem == ApiProblem.COURSE_TASK_UNCONFIRMED) {
+            val review = current.taskReview?.takeIf { it.key == key && it.courseId == current.platformCourseId(key) }
+                ?: return
+            if (existingId == null && !review.canDismiss) return
+            if (existingId != null && existingId !in review.candidates) return
+            closeTaskReview(key)
+        } else if (existingId != null) return
         courseTaskCreationRequests[key] = viewModelScope.launch {
             if (problem == ApiProblem.COURSE_TASK_UNCONFIRMED) {
                 try {
-                    tasks.dismiss(current.session, key.page, key.courseKey)
+                    if (existingId == null) tasks.dismiss(current.session, key.page, key.courseKey)
+                    else tasks.confirmReviewed(current.session, key.page, key.courseKey, existingId)
                 } catch (error: StudyApiException) {
                     if (isActiveSession(current.session)) updateSignedIn {
                         val failed = failure.copy(message = error.message)
-                        it.copy(courseTaskReceipts = it.courseTaskReceipts + (key to failed))
+                        it.copy(
+                            courseTaskReceipts = it.courseTaskReceipts + (key to failed),
+                            taskReview = current.taskReview?.copy(records = LoadState.Failed(error.message, error.problem)),
+                        )
                     }
                     return@launch
                 }
             }
-            if (isActiveSession(current.session)) updateSignedIn {
+            if (!isActiveSession(current.session)) return@launch
+            updateSignedIn {
                 // Dismissing the attempt state never loses a task the server already created.
-                val confirmed = it.confirmedTaskIds[key]
+                val confirmed = existingId ?: it.confirmedTaskIds[key]
                 val receipts = if (confirmed != null) {
                     it.courseTaskReceipts + (key to LoadState.Ready(confirmed))
                 } else {
                     it.courseTaskReceipts - key
                 }
-                it.copy(courseTaskReceipts = receipts)
+                it.copy(
+                    courseTaskReceipts = receipts,
+                    confirmedTaskIds = if (existingId != null) it.confirmedTaskIds + (key to existingId)
+                        else it.confirmedTaskIds,
+                )
             }
+            onResolved()
         }
     }
 

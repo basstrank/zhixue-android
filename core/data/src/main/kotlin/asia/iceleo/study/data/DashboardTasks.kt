@@ -52,7 +52,11 @@ data class DashboardTask(
     val estimatedSeconds: Long? = null,
     val remainingCourses: Int = 1,
     val currentCourse: String? = null,
+    val courseIds: Set<String> = emptySet(),
+    val failureCode: String? = null,
 ) {
+    fun coversCourse(id: String): Boolean = id == courseId || id in courseIds
+
     val updatedTime: Instant?
         get() = updatedAt?.let(::serverInstant)
 }
@@ -109,7 +113,12 @@ internal fun readDashboardTasks(payload: Any, source: DashboardTaskSource): List
     val tasks = List(items.length()) { index ->
         val item = items.optJSONObject(index) ?: throw StudyApiException(ApiProblem.INVALID_RESPONSE)
         val progress = item.optJSONObject("progress")
-        val message = item.text("message") ?: progress?.text("message")
+        val status = (item.text("status", "state") ?: progress?.text("status"))?.lowercase()
+        val failed = status == "failed" || status == "error"
+        val failure = if (failed) item.text("error_message", "failure_reason")
+            ?: (item.opt("error") as? String)?.takeIf(String::isNotBlank)
+            ?: item.optJSONObject("error")?.text("message") else null
+        val message = failure ?: item.text("message") ?: progress?.text("message")
         val updated = item.text("updated_at", "updatedAt")
         val finished = item.text("completed_at", "completedAt", "finished_at", "finishedAt")
         val started = item.text("started_at", "startedAt", "start_time")
@@ -124,7 +133,7 @@ internal fun readDashboardTasks(payload: Any, source: DashboardTaskSource): List
             source = source,
             id = item.text("task_id", "taskId", "id"),
             title = item.text("course_name", "courseName", "name", "title") ?: source.title,
-            status = when ((item.text("status", "state") ?: progress?.text("status"))?.lowercase()) {
+            status = when (status) {
                 "running", "started", "processing", "in_progress" -> DashboardTaskStatus.RUNNING
                 "queued", "pending", "starting" -> DashboardTaskStatus.QUEUED
                 "paused" -> DashboardTaskStatus.PAUSED
@@ -140,6 +149,11 @@ internal fun readDashboardTasks(payload: Any, source: DashboardTaskSource): List
             updatedAt = updated ?: finished ?: started ?: created,
             progress = taskProgress(item, source),
             statusMessage = message?.let(::taskDisplayText),
+            failureCode = if (failed) (item.text("error_code", "code") ?: item.optJSONObject("error")?.text("code"))
+                ?.takeIf { it.length <= 64 && it.all { ch -> ch.isLetterOrDigit() || ch == '_' } } else null,
+            courseIds = if (courseIds == null) emptySet() else (0 until courseIds.length()).mapNotNull {
+                courseIds.optString(it).takeIf { id -> id.isNotBlank() && id != "null" }
+            }.toSet(),
             currentItem = (item.text("current_video", "currentTask")
                 ?: progress?.text("current_video", "currentTask", "current_chapter", "current_course"))?.let(::taskDisplayText),
             videoProgress = if (source == DashboardTaskSource.CHAOXING) progress?.readVideoProgress() else null,
