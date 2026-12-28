@@ -1,0 +1,4 @@
+# Preserve context lines exactly, including mixed line endings in web.patch.
+*.patch -text
+*.sh text eol=lf
+*.py text eol=lf

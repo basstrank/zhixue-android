@@ -1,0 +1,356 @@
+--- a/backend/app/services/worker_forward.py
++++ b/backend/app/services/worker_forward.py
+@@ -20,6 +20,8 @@
+ from __future__ import annotations
+ 
+ import logging
++import threading
++from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+ import time
+ from typing import Any
+ 
+@@ -41,13 +43,12 @@
+ 
+ # 溢出粘性：期内即使原节点恢复也不回切，避免请求在节点间反复横跳。
+ _FAILOVER_TTL = 1800.0
+-# 入站健康探测缓存与超时：故障节点只探测一次，正常节点 15s 校准一次。
++# 入站健康探测缓存与超时：短时失败快速复查，正常节点 15s 校准一次。
+ _PROBE_CACHE_TTL = 15.0
+-_PROBE_TIMEOUT = (1.5, 2.5)
+ # 业务请求连接失败后的熔断窗口。
+ _BREAKER_SECONDS = 60.0
+ 
+-_PROBE_CACHE: dict[str, tuple[bool, float]] = {}
++_PROBE_CACHE: dict[str, tuple[bool, float, str]] = {}
+ _BREAKER: dict[str, float] = {}
+ 
+ _FAILOVER_DDL = """
+@@ -83,10 +84,6 @@
+ )
+ _session.mount("https://", HTTPAdapter(pool_connections=8, pool_maxsize=16))
+ 
+-# 探测专用：不重试，避免故障节点把请求线程拖长。
+-_probe_session = requests.Session()
+-
+-
+ def _to_int(value: Any) -> int | None:
+     """JWT 里 user_id 是 int，历史调用可能传 str；统一转 int，转不了返回 None。"""
+     try:
+@@ -114,36 +111,100 @@
+     if not node_id:
+         return
+     _BREAKER[node_id] = time.time() + _BREAKER_SECONDS
+-    _PROBE_CACHE[node_id] = (False, time.time())
++    _PROBE_CACHE[node_id] = (False, time.time(), "")
+     logger.warning(
+         "worker node %s marked unhealthy for %ss: %s",
+         node_id, int(_BREAKER_SECONDS), reason or "request failed",
+     )
+ 
+ 
++# Keep slow health checks off the request thread and coalesce concurrent probes.
++_PROBES = ThreadPoolExecutor(max_workers=8, thread_name_prefix="worker-health")
++_PROBE_LOCK = threading.Lock()
++_INFLIGHT = {}
++_FAILURE_TTL = 1.5
++_PROBE_BUDGET = 8.5
++
++
++def _check_health(node_id, endpoint):
++    started = time.monotonic()
++    reason = "timeout"
++    ok = False
++    for attempt in range(2):
++        left = _PROBE_BUDGET - (time.monotonic() - started)
++        if left < 0.5:
++            break
++        try:
++            # A new connection avoids reusing a stale keep-alive after a dropped link.
++            with requests.get(endpoint + "/health", timeout=(min(3.5, left * .45),
++                              min(5.0, left * .55)), allow_redirects=False) as resp:
++                ok = 200 <= resp.status_code < 300
++                reason = str(resp.status_code)
++                if ok or resp.status_code not in (502, 503, 504):
++                    break
++        except requests.RequestException as exc:
++            reason = type(exc).__name__
++        if not attempt:
++            time.sleep(.08)
++    with _PROBE_LOCK:
++        prev = _PROBE_CACHE.get(node_id)
++        if _breaker_open(node_id):
++            return False
++        _PROBE_CACHE[node_id] = (ok, time.time(), endpoint)
++    if not ok and (not prev or prev[0]):
++        logger.warning("worker node %s probe failed reason=%s", node_id, reason)
++    elif ok and prev and not prev[0]:
++        logger.info("worker node %s probe recovered", node_id)
++    return ok
++
++
++def _scheduled(node_id, endpoint):
++    with _PROBE_LOCK:
++        hit = _PROBE_CACHE.get(node_id)
++        if hit and len(hit) == 3 and hit[2] == endpoint:
++            ttl = _PROBE_CACHE_TTL if hit[0] else _FAILURE_TTL
++            if 0 <= time.time() - hit[1] < ttl:
++                cached = Future()
++                cached.set_result(hit[0])
++                return cached
++        entry = _INFLIGHT.get(node_id)
++        if entry and entry[0] == endpoint and not entry[1].done():
++            return entry[1]
++        future = _PROBES.submit(_check_health, node_id, endpoint)
++        _INFLIGHT[node_id] = endpoint, future
++        return future
++
++
+ def _probe(node_id: str, endpoint: str) -> bool:
+-    """GET /health 判断入站是否真的可达；结果缓存 15s。"""
+-    now = time.time()
+-    hit = _PROBE_CACHE.get(node_id)
+-    if hit and 0 <= now - hit[1] < _PROBE_CACHE_TTL:
+-        return hit[0]
+-    ok = False
+-    try:
+-        resp = _probe_session.get(
+-            endpoint.rstrip("/") + "/health", timeout=_PROBE_TIMEOUT
+-        )
+-        ok = 200 <= resp.status_code < 300
+-    except requests.RequestException:
+-        ok = False
+-    prev = hit[0] if hit else None
+-    _PROBE_CACHE[node_id] = (ok, now)
+-    if prev is True and not ok:
+-        logger.warning("worker node %s probe failed, marking unavailable", node_id)
+-    elif prev is False and ok:
+-        logger.warning("worker node %s probe recovered", node_id)
+-    elif prev is None and not ok:
+-        logger.warning("worker node %s initial probe failed", node_id)
+-    return ok
++    future = _scheduled(node_id, endpoint)
++    done, _ = wait([future], timeout=_PROBE_BUDGET)
++    return bool(done) and future.result() and not _breaker_open(node_id)
++
++
++def _healthy_candidates(rows, exclude=None):
++    pending = {}
++    for row in rows:
++        name = row.get("node_id")
++        if (name and name != exclude and row.get("accepts_tasks") and row.get("endpoint")
++                and not _breaker_open(name) and _fresh(row)):
++            endpoint = worker_registry.normalize_endpoint(row["endpoint"])
++            if endpoint:
++                pending[_scheduled(name, endpoint)] = row
++    healthy = set()
++    deadline = time.monotonic() + _PROBE_BUDGET
++    while pending:
++        done, _ = wait(pending, timeout=max(0, deadline - time.monotonic()),
++                       return_when=FIRST_COMPLETED)
++        if not done:
++            break
++        for future in done:
++            row = pending.pop(future)
++            if future.result() and not _breaker_open(row["node_id"]) and _fresh(row):
++                healthy.add(row["node_id"])
++        # Allow near-simultaneous replies to participate in load balancing.
++        if healthy:
++            deadline = min(deadline, time.monotonic() + .20)
++    return [row for row in rows if row.get("node_id") in healthy]
+ 
+ 
+ def _fresh(row: dict) -> bool:
+@@ -169,17 +230,9 @@
+     return _probe(node_id, worker_registry.normalize_endpoint(endpoint))
+ 
+ 
+-def _node_candidate(row: dict | None) -> bool:
+-    """可承接溢出/新分配的节点：必须接新任务。"""
+-    return bool(row) and bool(row.get("accepts_tasks")) and _node_alive(row)
+-
+-
+ def _pick(rows: list[dict], exclude: str | None = None) -> tuple[str, str] | None:
+     """挑负载最低的健康候选，返回 (node_id, endpoint)。"""
+-    cands = [
+-        r for r in rows
+-        if r.get("node_id") and r["node_id"] != exclude and _node_candidate(r)
+-    ]
++    cands = _healthy_candidates(rows, exclude)
+     if not cands:
+         return None
+     cands.sort(key=lambda r: (int(r.get("active_tasks") or 0), str(r["node_id"])))
+@@ -275,9 +328,7 @@
+         logger.exception("worker registry read failed, fallback to static nodes")
+         return {}
+     out: dict[str, str] = {}
+-    for row in rows:
+-        if not _node_candidate(row):
+-            continue
++    for row in _healthy_candidates(rows):
+         ep = worker_registry.normalize_endpoint(row.get("endpoint"))
+         if ep:
+             out[row["node_id"]] = ep
+@@ -355,9 +406,9 @@
+         )
+ 
+     # 3) 未绑定：现场分配
+-    candidates = [r["node_id"] for r in rows if _node_candidate(r)]
++    candidates = [r["node_id"] for r in _healthy_candidates(rows)]
+     if not candidates:
+-        raise HTTPException(status_code=503, detail="当前没有可用刷课节点")
++        raise HTTPException(status_code=503, detail="暂时无法连接课程节点，本次未提交。请稍后重试。")
+     selected = account_binding.assign(uid, candidates) if uid is not None else candidates[0]
+     if selected not in by_id or not _node_alive(by_id[selected]):
+         raise HTTPException(status_code=503, detail="节点分配暂不可用，请稍后重试")
+@@ -472,7 +523,7 @@
+         headers.pop("content-type", None)
+         if body is not None:
+             headers["content-type"] = "application/json"
+-    request_options = {"allow_redirects": False} if internal_route is not None else {}
++    request_options = {"allow_redirects": False} if internal_route is not None or (method == "POST" and path.rstrip("/") in ("/api/v1/course/start", "/api/v1/course/range/start")) else {}
+     try:
+         resp = await asyncio.to_thread(
+             _session.request,
+--- a/backend/app/services/worker_affinity.py
++++ b/backend/app/services/worker_affinity.py
+@@ -9,7 +9,7 @@
+ from fastapi import HTTPException
+ from fastapi.responses import JSONResponse
+ from app.db.session import get_db_session
+-from app.services import course_intake, worker_forward as forward, worker_registry
++from app.services import course_start_guard, course_intake, worker_forward as forward, worker_registry
+ 
+ logger = logging.getLogger(__name__)
+ _COURSE_LOGIN_COMPAT_TTL = 1800
+@@ -360,6 +360,34 @@
+         return failed("courses_response", 502, "学习通课程响应无效，请稍后重试")
+     logger.info("course login compatibility succeeded node=%s", node)
+     return JSONResponse({"status": "success", "message": "Login successful", "data": courses, "courses": courses})
++
++
++# Keep the one admitted POST alive long enough to persist its worker receipt,
++# even if the handset disconnects. Never repeat a POST on another worker.
++_pending_course_starts = set()
++
++
++def _start_finished(task):
++    _pending_course_starts.discard(task)
++    if not task.cancelled():
++        exc = task.exception()
++        if exc and not isinstance(exc, HTTPException):
++            logger.error("course submission failed: %s", type(exc).__name__)
++
++
++async def _submit_course(request, uid, node, target, key, claim):
++    response = await forward.forward_raw_request(request, target)
++    if 400 <= response.status_code < 500 and response.status_code != 408:
++        await asyncio.to_thread(course_start_guard.finish, uid, key, claim)
++        return response
++    if 200 <= response.status_code < 300:
++        payload = _response_object(response)
++        ident = _object_id(payload, "task_id") if isinstance(payload, dict) else None
++        if ident and _success(payload, "started"):
++            await asyncio.to_thread(_store_created, uid, "chaoxing", "learning_v3", ident, node)
++            await asyncio.to_thread(course_start_guard.finish, uid, key, claim, ident)
++            return response
++    raise HTTPException(503, "节点未及时确认启动结果，请先查看任务列表，暂勿重复提交。")
+ 
+ 
+ async def _dispatch(request, user_id):
+@@ -472,6 +500,17 @@
+         from app.services import worker_release
+         await asyncio.to_thread(worker_release.check_start, node, method, path)
+     course_login = node and target and login and method == "POST" and path == "/api/v1/course/login"
++    if creation and path in ("/api/v1/course/start", "/api/v1/course/range/start"):
++        start_key = course_start_guard.key_for(path, body)
++        if start_key:
++            claim, existing = await asyncio.to_thread(course_start_guard.reserve, uid, start_key)
++            if existing:
++                return JSONResponse({"status": "started", "task_id": existing, "reused": True,
++                                     "message": "该课程任务已提交，已返回原任务。", "progress": {}})
++            task = asyncio.create_task(_submit_course(request, uid, node, target, start_key, claim))
++            _pending_course_starts.add(task)
++            task.add_done_callback(_start_finished)
++            return await asyncio.shield(task)
+     if course_login:
+         cache_key = (node, target)
+         if _course_login_compat_until.get(cache_key, 0) > time.monotonic():
+--- /dev/null
++++ b/backend/app/services/course_start_guard.py
+@@ -0,0 +1,76 @@
++"""Coordinate course starts across gateway processes without holding a DB connection over HTTP."""
++import hashlib
++import json
++import uuid
++
++from fastapi import HTTPException
++
++from app.db.session import get_db_session
++
++
++SCHEMA = """
++CREATE TABLE IF NOT EXISTS public.course_start_guard (
++    user_id bigint NOT NULL,
++    selection text NOT NULL,
++    claim uuid NOT NULL,
++    task_id text,
++    expires_at timestamptz NOT NULL,
++    PRIMARY KEY (user_id, selection)
++)
++"""
++
++
++def install():
++    with get_db_session() as conn, conn.cursor() as cur:
++        cur.execute(SCHEMA)
++
++
++def key_for(path, body):
++    selectors = body.get("course_ids")
++    if not isinstance(selectors, list) or not selectors or not all(isinstance(s, str) for s in selectors):
++        return None
++    # Exclude credentials, billing settings, notifications and display order.
++    values = [path, str(body.get("username") or "").strip(),
++              sorted(set(selectors)), body.get("chapter_limits") or {},
++              body.get("start_chapter_id"), body.get("end_chapter_id")]
++    return hashlib.sha256(json.dumps(values, sort_keys=True).encode()).hexdigest()
++
++
++def reserve(uid, key):
++    claim = str(uuid.uuid4())
++    with get_db_session() as conn, conn.cursor() as cur:
++        # The unique insert serializes even the first request for a new selection.
++        cur.execute(
++            """INSERT INTO course_start_guard(user_id, selection, claim, expires_at)
++               VALUES (%s, %s, %s, now() + interval '150 seconds')
++               ON CONFLICT DO NOTHING RETURNING claim""", (uid, key, claim))
++        if cur.fetchone():
++            return claim, None
++        cur.execute(
++            """SELECT g.task_id, g.expires_at <= now() AS expired,
++                      (SELECT status FROM course_task_store t WHERE t.task_id=g.task_id
++                        AND t.user_id=g.user_id::text AND t.task_kind='chaoxing_learning') AS status
++               FROM course_start_guard g WHERE g.user_id=%s AND g.selection=%s FOR UPDATE""",
++            (uid, key))
++        row = cur.fetchone()
++        if row:
++            status = row["status"]
++            if status in ("completed", "failed", "stopped", "cancelled", "canceled", "error") or (
++                    row["expired"] and not status):
++                cur.execute(
++                    """UPDATE course_start_guard SET claim=%s, task_id=NULL,
++                              expires_at=now() + interval '150 seconds'
++                       WHERE user_id=%s AND selection=%s""", (claim, uid, key))
++                return claim, None
++            if row["task_id"]:
++                return None, row["task_id"]
++    raise HTTPException(409, "相同课程已提交，正在确认启动结果。请先查看任务列表，暂勿重复提交。")
++
++
++def finish(uid, key, claim, task_id=None):
++    with get_db_session() as conn, conn.cursor() as cur:
++        cur.execute(
++            """UPDATE course_start_guard SET task_id=%s,
++                      expires_at=CASE WHEN %s THEN now() ELSE now() + interval '10 minutes' END
++               WHERE user_id=%s AND selection=%s AND claim=%s""",
++            (task_id, task_id is None, uid, key, claim))
